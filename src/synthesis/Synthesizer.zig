@@ -45,12 +45,14 @@ const ScopeInfo = struct {
     is_macro: bool,
     num_scopes: usize = 0,
     last_is_loop: bool = false,
+    is_coroutine: bool,
 
     fn inc(self: *const @This(), is_loop: bool) ScopeInfo {
         return .{
             .is_macro = self.is_macro,
             .num_scopes = self.num_scopes + 1,
             .last_is_loop = is_loop,
+            .is_coroutine = self.is_coroutine,
         };
     }
 };
@@ -353,11 +355,19 @@ fn synthesizeExpr(self: *@This(), expr: *const types.Expr, section: *Section) er
 }
 
 fn synthesizeFnDefn(self: *@This(), fn_defn: *const types.FnDefn, section: *Section) error{OutOfMemory}!void {
+    const is_coroutine = self.isCoroutine(&fn_defn.scope);
+    if (is_coroutine) {
+        var collector = std.array_hash_map.String(void).empty;
+        try self.collectVarDecls(&fn_defn.scope, &collector);
+    }
     if (fn_defn.comp_args.len == 0) {
         try section.append("static ", .{}, 0);
         try self.synthesizeFnSig(&fn_defn.sig, fn_defn.name, section);
         try section.append(" {{{s}", .{self.newline_text}, 0);
-        try self.synthesizeScope(&fn_defn.scope, .{ .is_macro = false }, 1, section);
+        try self.synthesizeScope(&fn_defn.scope, .{
+            .is_macro = false,
+            .is_coroutine = is_coroutine,
+        }, 1, section);
         try section.append("}}{s}", .{self.newline_text}, 0);
     } else {
         try self.macro_section.append("#define {s}(", .{fn_defn.name}, 0);
@@ -368,7 +378,10 @@ fn synthesizeFnDefn(self: *@This(), fn_defn: *const types.FnDefn, section: *Sect
             try self.macro_section.append("{s}", .{a}, 0);
         }
         try self.macro_section.append(")\\{s}", .{self.newline_text}, 0);
-        try self.synthesizeScope(&fn_defn.scope, .{ .is_macro = true }, 1, &self.macro_section);
+        try self.synthesizeScope(&fn_defn.scope, .{
+            .is_macro = true,
+            .is_coroutine = is_coroutine,
+        }, 1, &self.macro_section);
         try self.macro_section.append("{s}", .{self.newline_text}, 0);
     }
 }
@@ -376,44 +389,201 @@ fn synthesizeFnDefn(self: *@This(), fn_defn: *const types.FnDefn, section: *Sect
 fn synthesizeScope(self: *@This(), scope: *const types.Scope, scopes: ScopeInfo, indent: usize, section: *Section) error{OutOfMemory}!void {
     for (scope.stmts) |*stmt| {
         try section.append("", .{}, indent);
+        try self.synthesizeStmt(stmt, scopes, indent, section);
+        if (scopes.is_macro) {
+            try section.append("\\", .{}, 0);
+        }
+        try section.append("{s}", .{self.newline_text}, 0);
+    }
+}
+
+fn synthesizeStmt(self: *@This(), stmt: *const types.Stmt, scopes: ScopeInfo, indent: usize, section: *Section) error{OutOfMemory}!void {
+    switch (stmt.*) {
+        .assign_stmt => |*assign_stmt| {
+            try self.synthesizeExpr(&assign_stmt.target, section);
+            try section.append(" = ", .{}, 0);
+            try self.synthesizeExpr(&assign_stmt.value, section);
+            try section.append(";", .{}, 0);
+        },
+        .block_stmt => |*block_stmt| {
+            try section.append("{{{s}", .{self.newline_text}, indent);
+            try self.synthesizeScope(&block_stmt.scope, scopes.inc(false), indent + 1, section);
+            try section.append("}}{s}", .{self.newline_text}, indent);
+        },
+        .break_stmt => |*break_stmt| {
+            try self.synthesizeJump("break", &break_stmt.index, scopes, indent, section);
+        },
+        .continue_stmt => |*continue_stmt| {
+            try self.synthesizeJump("continue", &continue_stmt.index, scopes, indent, section);
+        },
+        .fn_call => |*fn_call| {
+            try self.synthesizeExpr(fn_call.callee, section);
+            try section.append("(", .{}, 0);
+            for (fn_call.dynm_args, 0..) |*a, i| {
+                if (i > 0) {
+                    try section.append(", ", .{}, 0);
+                }
+                try self.synthesizeExpr(a, section);
+            }
+            try section.append(");", .{}, 0);
+        },
+        .for_stmt => |*for_stmt| {
+            try section.append("for (", .{}, 0);
+            try self.synthesizeVarDefn(&for_stmt.var_defn, section);
+            try section.append("; ", .{}, 0);
+            try self.synthesizeExpr(&for_stmt.expr, section);
+            try section.append("; ", .{}, 0);
+            try self.synthesizeStmt(for_stmt.stmt, scopes, indent + 1, section);
+            try section.append(") {{{s}", .{self.newline_text}, 0);
+            try self.synthesizeScope(&for_stmt.scope, scopes.inc(true), indent + 1, section);
+            try section.append("}}; ", .{}, 0);
+        },
+        .if_stmt => |*if_stmt| {
+            if (if_stmt.@"if".var_defn) |*if_defn| {
+                try section.append("{{ ", .{}, 0);
+                try self.synthesizeVarDefn(if_defn, section);
+                try section.append("; ", .{}, 0);
+            }
+            try section.append("if (", .{}, 0);
+            try self.synthesizeExpr(&if_stmt.@"if".expr, section);
+            try section.append(") {{{s}", .{self.newline_text}, 0);
+            try self.synthesizeScope(&if_stmt.@"if".scope, scopes.inc(false), indent + 1, section);
+            try section.append("}}", .{}, indent);
+            if (if_stmt.elif.len > 0 or if_stmt.@"else" != null) {
+                try section.append(" else {{{s}", .{self.newline_text}, 0);
+                if (if_stmt.elif.len == 0) {
+                    if (if_stmt.@"else".?.var_defn) |*else_defn| {
+                        try self.synthesizeVarDefn(else_defn, section);
+                        try section.append(";{s}", .{self.newline_text}, 0);
+                    }
+                    try self.synthesizeScope(&if_stmt.@"else".?.scope, scopes.inc(false), indent + 1, section);
+                } else {
+                    try self.synthesizeStmt(&.{
+                        .if_stmt = .{
+                            .@"if" = if_stmt.elif[0],
+                            .elif = if_stmt.elif[1..],
+                            .@"else" = if_stmt.@"else",
+                        },
+                    }, scopes.inc(false), indent + 1, section);
+                }
+                try section.append("}}", .{}, indent);
+            }
+        },
+        .return_stmt => |*ret_stmt| {
+            try section.append("return", .{}, 0);
+            if (ret_stmt.value) |*ret_expr| {
+                try section.append(" ", .{}, 0);
+                try self.synthesizeExpr(ret_expr, section);
+            }
+            try section.append(";", .{}, 0);
+        },
+        .var_decl => |*var_decl| {
+            try self.synthesizeType(&var_decl.type, section);
+            try section.append("{s};", .{var_decl.name}, 0);
+        },
+        .yield_stmt => |*yield_stmt| {
+            _ = yield_stmt;
+        },
+    }
+}
+
+fn isCoroutine(self: *@This(), scope: *const types.Scope) bool {
+    for (scope.stmts) |*stmt| {
         switch (stmt.*) {
-            .assign_stmt => |*assign_stmt| {
-                try self.synthesizeExpr(&assign_stmt.target, section);
-                try section.append(" = ", .{}, 0);
-                try self.synthesizeExpr(&assign_stmt.value, section);
-                try section.append(";{s}", .{self.newline_text}, 0);
+            .yield_stmt => return true,
+            .block_stmt => |*block_stmt| {
+                if (self.isCoroutine(&block_stmt.scope)) return true;
+            },
+            .if_stmt => |*if_stmt| {
+                if (self.isCoroutine(&if_stmt.@"if".scope)) return true;
+                for (if_stmt.elif) |*elif| {
+                    if (self.isCoroutine(&elif.scope)) return true;
+                }
+                if (if_stmt.@"else") |*@"else"| {
+                    if (self.isCoroutine(&@"else".scope)) return true;
+                }
+            },
+            .for_stmt => |*for_stmt| {
+                var for_stmt_scope = [_]types.Stmt{for_stmt.stmt.*};
+                if (self.isCoroutine(&.{ .stmts = &for_stmt_scope }) or self.isCoroutine(&for_stmt.scope)) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn collectVarDecls(self: *@This(), scope: *const types.Scope, collector: *std.array_hash_map.String(void)) error{OutOfMemory}!void {
+    for (scope.stmts) |stmt| {
+        switch (stmt) {
+            .assign_stmt => |*assign_stmt| switch (assign_stmt.target) {
+                .primary => |*primary| switch (primary.*) {
+                    .value_ref => |*value_ref| try collector.put(self.allocator, value_ref.name, {}),
+                    else => {},
+                },
+                else => {},
             },
             .block_stmt => |*block_stmt| {
-                try section.append("{{{s}", .{self.newline_text}, indent);
-                try self.synthesizeScope(&block_stmt.scope, scopes.inc(false), indent + 1, section);
-                try section.append("}}{s}", .{self.newline_text}, indent);
+                try self.collectVarDecls(&block_stmt.scope, collector);
             },
-            .break_stmt => |*break_stmt| {
-                try self.synthesizeJump("break", &break_stmt.index, scopes, indent, section);
+            .for_stmt => |*for_stmt| {
+                try collector.put(self.allocator, for_stmt.var_defn.name, {});
+                try self.collectVarDecls(&for_stmt.scope, collector);
             },
-            .continue_stmt => |*continue_stmt| {
-                try self.synthesizeJump("continue", &continue_stmt.index, scopes, indent, section);
-            },
-            .fn_call => |*fn_call| {
-                _ = fn_call;
+            .if_stmt => |*if_stmt| {
+                if (if_stmt.@"if".var_defn) |*if_defn| {
+                    try collector.put(self.allocator, if_defn.name, {});
+                }
+                try self.collectVarDecls(&if_stmt.@"if".scope, collector);
+                for (if_stmt.elif) |*elif_branch| {
+                    if (elif_branch.var_defn) |*elif_defn| {
+                        try collector.put(self.allocator, elif_defn.name, {});
+                    }
+                    try self.collectVarDecls(&elif_branch.scope, collector);
+                }
+                if (if_stmt.@"else") |*else_branch| {
+                    if (else_branch.var_defn) |*else_defn| {
+                        try collector.put(self.allocator, else_defn.name, {});
+                    }
+                    try self.collectVarDecls(&else_branch.scope, collector);
+                }
             },
             else => {},
         }
     }
 }
 
+fn synthesizeVarDefn(self: *@This(), var_defn: *const types.VarDefn, section: *Section) error{OutOfMemory}!void {
+    try section.append("auto {s} = ", .{var_defn.name}, 0);
+    try self.synthesizeExpr(&var_defn.value, section);
+}
+
 fn synthesizeJump(self: *@This(), comptime stmt: []const u8, index_expr: *const ?types.Expr, scopes: ScopeInfo, indent: usize, section: *Section) error{OutOfMemory}!void {
-    if (index_expr.*) |*index| {
+    const fmt = "goto $" ++ stmt ++ "${d};{s}";
+    if (index_expr.*) |*index| index_blk: {
+        switch (index.*) {
+            .primary => |*primary| switch (primary.*) {
+                .literal => |*lit| switch (lit.*) {
+                    .int => |*int_lit| {
+                        try section.append(fmt, .{ std.fmt.parseInt(usize, int_lit.value, 0) catch unreachable, self.newline_text }, 0);
+                        break :index_blk;
+                    },
+                    else => {},
+                },
+                else => {},
+            },
+            else => {},
+        }
         try section.append("switch (", .{}, indent);
         try self.synthesizeExpr(index, section);
         try section.append(") {{{s}", .{self.newline_text}, 0);
         for (0..scopes.num_scopes) |i| {
-            try section.append("case  {d}: goto $" ++ stmt ++ "${d};{s}", .{ 1 + i, i, self.newline_text }, indent + 1);
-            try section.append("case -{d}: goto $" ++ stmt ++ "${d};{s}", .{ 1 + i, scopes.num_scopes - (1 + i), self.newline_text }, indent + 1);
+            try section.append("case  {d}: " ++ fmt, .{ 1 + i, i, self.newline_text }, indent + 1);
+            try section.append("case -{d}: " ++ fmt, .{ 1 + i, scopes.num_scopes - (1 + i), self.newline_text }, indent + 1);
         }
         try section.append("}}{s}", .{self.newline_text}, indent);
         try section.append(stmt ++ ";{s}", .{self.newline_text}, indent);
     } else {
-        try section.append("goto $" ++ stmt ++ "${d};{s}", .{ scopes.num_scopes - 1, self.newline_text }, indent);
+        try section.append(fmt, .{ scopes.num_scopes - 1, self.newline_text }, indent);
     }
 }
