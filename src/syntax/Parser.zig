@@ -578,7 +578,15 @@ fn pointerType(self: *Parser) BodyError!types.PointerType {
     try self.require(token("*"), null);
     self.skipWs();
     if (try self.optionalBox(parseType)) |pointee| return .{ .type = pointee };
-    if (self.parseValueName()) |name| return .{ .@"fn" = name };
+    if (self.parseValueName()) |name| {
+        const comp_args = try self.optional(parseCompArgsDefn);
+        return .{
+            .@"fn" = .{
+                .fn_name = name,
+                .comp_args = comp_args orelse &.{},
+            },
+        };
+    }
     self.proposeError("Expected a type or a function name after '*'", .normal);
     return error.NoMatch;
 }
@@ -1529,7 +1537,7 @@ const parseEnumMember = rule(types.EnumMember, enumMember);
 fn enumDefn(self: *Parser) BodyError!types.EnumDefn {
     if (!self.parseKeyword("enum")) return error.NoMatch;
     try self.require(whitespace("'enum'"), .own);
-    const tag = try self.require(parseTypeDecl, "Expected a type name after 'enum'");
+    const tag = try self.require(typeNameItem, "Expected a type name after 'enum'");
     errdefer self.release(tag);
     self.skipWs();
     try self.require(token("{"), .own);

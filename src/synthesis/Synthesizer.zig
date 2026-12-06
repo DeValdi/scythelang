@@ -3,6 +3,20 @@ const types = @import("../syntax/types.zig");
 
 const Synthesizer = @This();
 
+const VarPathElem = usize;
+const VarPathBuilder = std.ArrayList(VarPathElem);
+const VarPath = []VarPathElem;
+const VarMapInner = std.array_hash_map.ArrayHashMap(
+    VarPath,
+    types.Type,
+    struct {
+        pub const hash = std.array_hash_map.getAutoHashStratFn(VarPath, @This(), std.hash.Strategy.DeepRecursive);
+        pub const eql = std.array_hash_map.getAutoEqlFn(VarPath, @This());
+    },
+    false,
+);
+const VarMap = std.array_hash_map.String(*VarMapInner);
+
 allocator: std.mem.Allocator,
 initial_indent: usize,
 indent_text: []const u8,
@@ -12,9 +26,10 @@ type_section: Section,
 lambda_section: Section,
 macro_section: Section,
 
-history: std.BufSet,
-
 lambda_ctr: usize = 0,
+
+named_types_defns: std.array_hash_map.String([]types.VarDecl) = .empty,
+coroutines_ret_types: std.array_hash_map.String(types.Type) = .empty,
 
 const Section = struct {
     synth: *const Synthesizer,
@@ -46,6 +61,7 @@ const ScopeInfo = struct {
     num_scopes: usize = 0,
     last_is_loop: bool = false,
     is_coroutine: bool,
+    vars: std.array_hash_map.String(void) = .empty,
 
     fn inc(self: *const @This(), is_loop: bool) ScopeInfo {
         return .{
@@ -68,8 +84,6 @@ pub fn init(allocator: std.mem.Allocator, initialIndent: usize, indentText: []co
         .type_section = try Section.init(synth, "Types"),
         .lambda_section = try Section.init(synth, "Lambdas"),
         .macro_section = try Section.init(synth, "Macros"),
-
-        .history = std.BufSet.init(allocator),
     };
     return synth;
 }
@@ -88,13 +102,48 @@ fn synthesizeTopItem(self: *@This(), item: *const types.TopItem, indent: usize) 
 
 fn synthesizeTypeDefn(self: *@This(), defn: *const types.TypeDefn, indent: usize) error{OutOfMemory}!void {
     switch (defn.*) {
-        .@"struct" => |*value| try self.synthesizeStructDefn(value, indent),
-        else => {},
+        .@"struct" => |*value| try self.synthesizeStructOrUnionDefn("struct", value, indent),
+        .@"union" => |*value| try self.synthesizeStructOrUnionDefn("union", value, indent),
+        .@"enum" => |*value| {
+            try self.type_section.append("typedef enum", .{}, indent);
+            var enum_type: ?types.IntType = null;
+            for (value.members) |*member| {
+                if (member.value) |*expr| {
+                    switch (try self.getExprType(expr)) {
+                        .int => |*member_int_type| {
+                            if (enum_type) |*enum_type_value| {
+                                enum_type = matchIntTypes(enum_type_value.*, member_int_type.*);
+                            } else {
+                                enum_type = member_int_type.*;
+                            }
+                        },
+                        else => {},
+                    }
+                }
+            }
+            if (enum_type) |*enum_type_value| {
+                try self.type_section.append(" : ", .{}, 0);
+                try self.synthesizeInt(enum_type_value, &self.type_section);
+            }
+            try self.type_section.append(" {{{s}", .{self.newline_text}, indent);
+            for (value.members, 0..) |*member, i| {
+                try self.type_section.append("{s}", .{member.name}, indent + 1);
+                if (member.value) |*member_value| {
+                    try self.type_section.append(" = ", .{}, 0);
+                    try self.synthesizeExpr(member_value, &self.type_section);
+                }
+                if (i < value.members.len - 1) {
+                    try self.type_section.append(",", .{}, 0);
+                }
+                try self.type_section.append("{s}", .{self.newline_text}, 0);
+            }
+            try self.type_section.append("}} {s};{s}", .{ value.tag, self.newline_text }, indent);
+        },
     }
 }
 
-fn synthesizeStructDefn(self: *@This(), defn: *const types.StructDefn, indent: usize) error{OutOfMemory}!void {
-    try self.type_section.append("typedef struct {{{s}", .{self.newline_text}, indent);
+fn synthesizeStructOrUnionDefn(self: *@This(), comptime kind: []const u8, defn: anytype, indent: usize) error{OutOfMemory}!void {
+    try self.type_section.append("typedef " ++ kind ++ " {{{s}", .{self.newline_text}, indent);
 
     for (defn.members) |*member| {
         try self.type_section.append("", .{}, indent + 1);
@@ -103,6 +152,8 @@ fn synthesizeStructDefn(self: *@This(), defn: *const types.StructDefn, indent: u
     }
 
     try self.type_section.append("}} {s};{s}", .{ defn.tag.name, self.newline_text }, indent);
+
+    try self.named_types_defns.put(self.allocator, defn.tag.name, defn.members);
 }
 
 fn synthesizeFnSig(self: *@This(), sig: *const types.FnSig, name: []const u8, section: *Section) error{OutOfMemory}!void {
@@ -141,8 +192,13 @@ fn synthesizeType(self: *@This(), @"type": *const types.Type, section: *Section)
         .pointer => |*ptr_type| {
             try section.append("typeof(", .{}, 0);
             switch (ptr_type.*) {
-                .@"fn" => |fn_name| {
-                    try section.append("{s}$State", .{fn_name}, 0);
+                .@"fn" => |*@"fn"| {
+                    try section.append("{s}", .{@"fn".fn_name}, 0);
+                    for (@"fn".comp_args) |*a| {
+                        try section.append("$", .{}, 0);
+                        try self.synthesizeType(a, section);
+                    }
+                    try section.append("$State", .{}, 0);
                 },
                 .type => |t| {
                     try self.synthesizeType(t, section);
@@ -187,24 +243,25 @@ fn synthesizeExpr(self: *@This(), expr: *const types.Expr, section: *Section) er
                 .literal => |*lit| {
                     switch (lit.*) {
                         .int => |*int_lit| {
-                            var needs_cast = true;
-                            switch (int_lit.type) {
+                            const needs_cast = blk: switch (int_lit.type) {
                                 .char => {
                                     try section.append("(char)(", .{}, 0);
+                                    break :blk true;
                                 },
                                 .short => {
                                     try section.append("(short)(", .{}, 0);
+                                    break :blk true;
                                 },
                                 .uchar => {
                                     try section.append("(unsigned char)(", .{}, 0);
+                                    break :blk true;
                                 },
                                 .ushort => {
                                     try section.append("(unsigned short)(", .{}, 0);
+                                    break :blk true;
                                 },
-                                else => {
-                                    needs_cast = false;
-                                },
-                            }
+                                else => false,
+                            };
                             try section.append("{s}", .{int_lit.value}, 0);
                             switch (int_lit.type) {
                                 .uchar, .ushort, .uint, .ulong, .ulonglong => {
@@ -303,7 +360,7 @@ fn synthesizeExpr(self: *@This(), expr: *const types.Expr, section: *Section) er
                     try section.append(")", .{}, 0);
                 },
                 .lambda => |*lambda| {
-                    const fn_name = try std.fmt.allocPrint(self.allocator, "$Lambda{d}", .{self.lambda_ctr});
+                    const fn_name = try std.fmt.allocPrint(self.allocator, "Lambda${d}", .{self.lambda_ctr});
                     self.lambda_ctr += 1;
                     try section.append("{s}", .{fn_name}, 0);
                     try self.synthesizeFnDefn(&.{
@@ -357,8 +414,9 @@ fn synthesizeExpr(self: *@This(), expr: *const types.Expr, section: *Section) er
 fn synthesizeFnDefn(self: *@This(), fn_defn: *const types.FnDefn, section: *Section) error{OutOfMemory}!void {
     const is_coroutine = self.isCoroutine(&fn_defn.scope);
     if (is_coroutine) {
-        var collector = std.array_hash_map.String(void).empty;
-        try self.collectVarDecls(&fn_defn.scope, &collector);
+        var var_map = VarMap.empty;
+        var path = VarPathBuilder.empty;
+        try self.fillVarMap(&fn_defn.scope, &var_map, &path);
     }
     if (fn_defn.comp_args.len == 0) {
         try section.append("static ", .{}, 0);
@@ -429,11 +487,15 @@ fn synthesizeStmt(self: *@This(), stmt: *const types.Stmt, scopes: ScopeInfo, in
         },
         .for_stmt => |*for_stmt| {
             try section.append("for (", .{}, 0);
-            try self.synthesizeVarDefn(&for_stmt.var_defn, section);
+            if (for_stmt.var_defn) |*var_defn| {
+                try self.synthesizeVarDefn(var_defn, section);
+            }
             try section.append("; ", .{}, 0);
             try self.synthesizeExpr(&for_stmt.expr, section);
             try section.append("; ", .{}, 0);
-            try self.synthesizeStmt(for_stmt.stmt, scopes, indent + 1, section);
+            if (for_stmt.stmt) |_stmt| {
+                try self.synthesizeStmt(_stmt, scopes, indent + 1, section);
+            }
             try section.append(") {{{s}", .{self.newline_text}, 0);
             try self.synthesizeScope(&for_stmt.scope, scopes.inc(true), indent + 1, section);
             try section.append("}}; ", .{}, 0);
@@ -504,8 +566,11 @@ fn isCoroutine(self: *@This(), scope: *const types.Scope) bool {
                 }
             },
             .for_stmt => |*for_stmt| {
-                var for_stmt_scope = [_]types.Stmt{for_stmt.stmt.*};
-                if (self.isCoroutine(&.{ .stmts = &for_stmt_scope }) or self.isCoroutine(&for_stmt.scope)) return true;
+                if (for_stmt.stmt) |_stmt| {
+                    var stmt_scope = [_]types.Stmt{_stmt.*};
+                    if (self.isCoroutine(&.{ .stmts = &stmt_scope })) return true;
+                }
+                return self.isCoroutine(&for_stmt.scope);
             },
             else => {},
         }
@@ -513,44 +578,287 @@ fn isCoroutine(self: *@This(), scope: *const types.Scope) bool {
     return false;
 }
 
-fn collectVarDecls(self: *@This(), scope: *const types.Scope, collector: *std.array_hash_map.String(void)) error{OutOfMemory}!void {
+fn incPath(self: *@This(), path: *VarPathBuilder) void {
+    _ = self;
+    path.items[path.items.len - 1] += 1;
+}
+
+fn decPath(self: *@This(), path: *VarPathBuilder) void {
+    _ = self;
+    path.items[path.items.len - 1] -= 1;
+}
+
+fn pushPath(self: *@This(), path: *VarPathBuilder) void {
+    try path.append(self.allocator, 0);
+}
+
+fn popPath(self: *@This(), path: *VarPathBuilder) void {
+    _ = self;
+    path.pop();
+}
+
+fn putVarMap(self: *@This(), var_map: *VarMap, var_name: []const u8, path: *const VarPathBuilder, @"type": types.Type) error{OutOfMemory}!void {
+    var inner_map: *VarMapInner = undefined;
+    if (var_map.get(var_name)) |value| {
+        inner_map = value;
+    } else {
+        inner_map = try self.allocator.create(VarMapInner);
+        try var_map.put(self.allocator, var_name, inner_map);
+    }
+    try inner_map.put(self.allocator, (try path.clone(self.allocator)).items, @"type");
+}
+
+fn fillVarMap(self: *@This(), scope: *const types.Scope, var_map: *VarMap, path: *VarPathBuilder) error{OutOfMemory}!void {
     for (scope.stmts) |stmt| {
         switch (stmt) {
             .assign_stmt => |*assign_stmt| switch (assign_stmt.target) {
                 .primary => |*primary| switch (primary.*) {
-                    .value_ref => |*value_ref| try collector.put(self.allocator, value_ref.name, {}),
+                    .value_ref => |*value_ref| try self.putVarMap(var_map, value_ref.name, path, try self.getExprType(&assign_stmt.value)),
                     else => {},
                 },
                 else => {},
             },
             .block_stmt => |*block_stmt| {
-                try self.collectVarDecls(&block_stmt.scope, collector);
+                try self.fillVarMap(&block_stmt.scope, var_map, path);
             },
             .for_stmt => |*for_stmt| {
-                try collector.put(self.allocator, for_stmt.var_defn.name, {});
-                try self.collectVarDecls(&for_stmt.scope, collector);
+                if (for_stmt.var_defn) |*var_defn| {
+                    try self.putVarMap(var_map, var_defn.name, path, try self.getExprType(&var_defn.value));
+                }
+                try self.fillVarMap(&for_stmt.scope, var_map, path);
             },
             .if_stmt => |*if_stmt| {
                 if (if_stmt.@"if".var_defn) |*if_defn| {
-                    try collector.put(self.allocator, if_defn.name, {});
+                    try self.putVarMap(var_map, if_defn.name, path, try self.getExprType(&if_defn.value));
                 }
-                try self.collectVarDecls(&if_stmt.@"if".scope, collector);
+                try self.fillVarMap(&if_stmt.@"if".scope, var_map, path);
                 for (if_stmt.elif) |*elif_branch| {
                     if (elif_branch.var_defn) |*elif_defn| {
-                        try collector.put(self.allocator, elif_defn.name, {});
+                        try self.putVarMap(var_map, elif_defn.name, path, try self.getExprType(&elif_defn.value));
                     }
-                    try self.collectVarDecls(&elif_branch.scope, collector);
+                    try self.fillVarMap(&elif_branch.scope, var_map, path);
                 }
                 if (if_stmt.@"else") |*else_branch| {
                     if (else_branch.var_defn) |*else_defn| {
-                        try collector.put(self.allocator, else_defn.name, {});
+                        try self.putVarMap(var_map, else_defn.name, path, try self.getExprType(&else_defn.value));
                     }
-                    try self.collectVarDecls(&else_branch.scope, collector);
+                    try self.fillVarMap(&else_branch.scope, var_map, path);
                 }
             },
             else => {},
         }
     }
+}
+
+fn matchIntTypes(int_type_0: types.IntType, int_type_1: types.IntType) types.IntType {
+    const signed_0 = isSigned(int_type_0);
+    const signed_1 = isSigned(int_type_1);
+    const rank_0 = getRank(int_type_0);
+    const rank_1 = getRank(int_type_1);
+    if (signed_0 == signed_1) {
+        if (rank_0 == rank_1) {
+            return int_type_0;
+        } else {
+            return getIntType(@max(rank_0, rank_1), signed_0);
+        }
+    }
+    if (!signed_0 and rank_0 >= rank_1) {
+        return int_type_0;
+    }
+    if (!signed_1 and rank_1 >= rank_0) {
+        return int_type_1;
+    }
+    if (signed_0) {
+        return int_type_0;
+    } else {
+        return int_type_1;
+    }
+}
+
+fn getExprType(self: *@This(), expr: *const types.Expr) error{OutOfMemory}!types.Type {
+    switch (expr.*) {
+        .bin_op => |*bin_op| {
+            const base_type_0 = try self.getExprType(bin_op.expr0);
+            const base_type_1 = try self.getExprType(bin_op.expr1);
+            if (base_type_0 == .double or base_type_1 == .double) {
+                return .double;
+            }
+            if (base_type_0 == .float or base_type_1 == .float) {
+                return .float;
+            }
+            switch (base_type_0) {
+                .int => |*int_type_0| switch (base_type_1) {
+                    .int => |*int_type_1| {
+                        return .{ .int = matchIntTypes(int_type_0.*, int_type_1.*) };
+                    },
+                    else => return .void,
+                },
+                else => return .void,
+            }
+        },
+        .cast => |*cast| return cast.type,
+        .index => |*index| {
+            const base_type = try self.getExprType(index.base);
+            switch (base_type) {
+                .array => |*arr_type| return arr_type.type.*,
+                .pointer => |*ptr_type| return ptr_type.type.*,
+                else => return .void,
+            }
+        },
+        .member => |*member| {
+            const base_type = try self.getExprType(member.base);
+            switch (base_type) {
+                .named => |*type_ref| {
+                    if (self.named_types_defns.get(type_ref.name)) |members| {
+                        for (members) |*m| {
+                            if (std.mem.eql(u8, m.name, member.name)) {
+                                return m.type;
+                            }
+                        }
+                    }
+                    return .void;
+                },
+                else => return .void,
+            }
+        },
+        .fn_call => |*fn_call| {
+            return blk: switch (try self.getExprType(fn_call.callee)) {
+                .pointer => |*ptr_type| switch (ptr_type.*) { // expr is pointer to...
+                    .type => |t| switch (t.*) { // expr is pointer to type...
+                        .@"fn" => |*fn_sig| .{ .@"fn" = fn_sig.* },
+                        else => return .void,
+                    },
+                    .@"fn" => |*fn_sig| { // expr is pointer to coroutine state
+                        const ret_type_name = try std.mem.concat(self.allocator, u8, &.{ fn_sig.fn_name, "$RetType" });
+                        break :blk .{
+                            .named = .{
+                                .name = ret_type_name,
+                                .comp_args = fn_sig.comp_args,
+                            },
+                        };
+                    },
+                },
+                .@"fn" => |*fn_sig| (fn_sig.ret_type orelse &types.Type{ .void = {} }).*, // expr is normal function
+                else => return .void,
+            };
+        },
+        .primary => |*primary| return switch (primary.*) {
+            .expr => |inner| self.getExprType(inner),
+            .lambda => |*lambda| types.Type{
+                .pointer = .{
+                    .type = &(try self.allocator.dupe(types.Type, &.{
+                        .{ .@"fn" = lambda.sig },
+                    }))[0],
+                },
+            },
+            .literal => |*lit| switch (lit.*) {
+                .@"enum" => |*enum_lit| types.Type{ .named = .{
+                    .name = try std.mem.concat(self.allocator, u8, &.{ enum_lit.namespace, "$", enum_lit.value }),
+                    .comp_args = &.{},
+                } },
+                .@"struct" => |*struct_lit| types.Type{ .named = .{ .name = struct_lit.tag.name, .comp_args = struct_lit.tag.comp_args } },
+                .@"union" => |*union_lit| types.Type{ .named = .{ .name = union_lit.tag.name, .comp_args = union_lit.tag.comp_args } },
+                .array => |*array_lit| types.Type{
+                    .array = .{
+                        .len = &(try self.allocator.dupe(types.Expr, &.{
+                            .{ .primary = .{
+                                .literal = .{
+                                    .int = .{
+                                        .value = try std.fmt.allocPrint(self.allocator, "{d}", .{array_lit.values.len}),
+                                        .type = .int,
+                                    },
+                                },
+                            } },
+                        }))[0],
+                        .type = &(try self.allocator.dupe(types.Type, &.{try self.getExprType(&array_lit.values[0])}))[0],
+                    },
+                },
+                .bool => types.Type{ .bool = {} },
+                .char => types.Type{ .int = .char },
+                .float => |*float_lit| switch (float_lit.type) {
+                    .float => types.Type{ .float = {} },
+                    .double => types.Type{ .double = {} },
+                },
+                .int => |*int_lit| switch (int_lit.type) {
+                    .char => types.Type{ .int = .char },
+                    .short => types.Type{ .int = .short },
+                    .int => types.Type{ .int = .int },
+                    .long => types.Type{ .int = .long },
+                    .longlong => types.Type{ .int = .longlong },
+                    .uchar => types.Type{ .int = .uchar },
+                    .ushort => types.Type{ .int = .ushort },
+                    .uint => types.Type{ .int = .uint },
+                    .ulong => types.Type{ .int = .ulong },
+                    .ulonglong => types.Type{ .int = .ulonglong },
+                },
+                .null => types.Type{ .named = .{
+                    .name = "nullptr_t",
+                    .comp_args = &.{},
+                } },
+                .string => types.Type{ .named = .{
+                    .name = "const char *",
+                    .comp_args = &.{},
+                } },
+            },
+            .value_ref => |*value_ref| .{
+                .named = .{
+                    .name = value_ref.name,
+                    .comp_args = value_ref.comp_args,
+                },
+            },
+        },
+        .un_op => |*un_op| {
+            const base_type = try self.getExprType(un_op.expr);
+            return switch (un_op.op[0]) {
+                '&' => .{ .pointer = .{
+                    .type = &(try self.allocator.dupe(types.Type, &.{base_type}))[0],
+                } },
+                '*' => switch (base_type) {
+                    .pointer => |*ptr_type| ptr_type.type.*,
+                    else => return .void,
+                },
+                '~', '+', '-' => .{
+                    .int = promoteIntType(base_type.int),
+                },
+                else => return .void,
+            };
+        },
+    }
+}
+
+fn promoteIntType(@"type": types.IntType) types.IntType {
+    return switch (@"type") {
+        .char, .short, .uchar, .ushort => .int,
+        else => @"type",
+    };
+}
+
+fn isSigned(@"type": types.IntType) bool {
+    return switch (@"type") {
+        .char, .short, .int, .long, .longlong => true,
+        else => false,
+    };
+}
+
+fn getRank(@"type": types.IntType) usize {
+    return switch (@"type") {
+        .char, .uchar => 1,
+        .short, .ushort => 2,
+        .int, .uint => 3,
+        .long, .ulong => 4,
+        .longlong, .ulonglong => 5,
+    };
+}
+
+fn getIntType(rank: usize, is_signed: bool) types.IntType {
+    return switch (rank) {
+        1 => if (is_signed) .char else .uchar,
+        2 => if (is_signed) .short else .ushort,
+        3 => if (is_signed) .int else .uint,
+        4 => if (is_signed) .long else .ulong,
+        5 => if (is_signed) .longlong else .ulonglong,
+        else => unreachable,
+    };
 }
 
 fn synthesizeVarDefn(self: *@This(), var_defn: *const types.VarDefn, section: *Section) error{OutOfMemory}!void {
@@ -559,7 +867,7 @@ fn synthesizeVarDefn(self: *@This(), var_defn: *const types.VarDefn, section: *S
 }
 
 fn synthesizeJump(self: *@This(), comptime stmt: []const u8, index_expr: *const ?types.Expr, scopes: ScopeInfo, indent: usize, section: *Section) error{OutOfMemory}!void {
-    const fmt = "goto $" ++ stmt ++ "${d};{s}";
+    const fmt = "goto " ++ stmt ++ "${d};{s}";
     if (index_expr.*) |*index| index_blk: {
         switch (index.*) {
             .primary => |*primary| switch (primary.*) {

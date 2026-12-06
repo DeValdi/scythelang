@@ -65,7 +65,7 @@ type_decl = type_name, [{ws}, comp_args_decl];
 type
     = (["unsigned", ws, {ws}], ("char" | "short" | "int" | "long" | ("long", ws, {ws}, "long"))) | "float" | "double" | "void" | "bool"
     | (type_name, [comp_args_defn])
-    | "*", {ws}, (type | value_name) (* pointer to element of <type> OR to a specific function, denoting a coroutine context to that function *)
+    | "*", {ws}, (type | (value_name, [comp_args_defn])) (* pointer to element of <type> OR to a specific function, denoting a coroutine context to that function *)
     | "[", {ws}, expr, {ws}, "]", {ws}, type (* array of <expr> elements of <type> *)
     | "fn", {ws}, fn_sig; (* function type (not pointer!) *)
 
@@ -101,7 +101,7 @@ literal
 
 struct_defn = "struct", ws, {ws}, type_decl, {ws}, "{", many_var_decl, "}"; (* trailing comma allowed *)
 union_defn = "union", ws, {ws}, type_decl, {ws}, "{", many_var_decl, "}"; (* trailing comma allowed *)
-enum_defn = "enum", ws, {ws}, type_decl, {ws}, "{", { {ws}, const_name, [ {ws}, "=", {ws}, expr ], {ws}, "," }, [ {ws}, const_name, [ {ws}, "=", {ws}, expr ] ], {ws}, "}";
+enum_defn = "enum", ws, {ws}, type_name, {ws}, "{", { {ws}, const_name, [ {ws}, "=", {ws}, expr ], {ws}, "," }, [ {ws}, const_name, [ {ws}, "=", {ws}, expr ] ], {ws}, "}";
 type_defn = struct_defn | union_defn | enum_defn;
 
 alias_stmt = "alias", ws, {ws}, type_decl, {ws}, "=", {ws}, type; (* like C's typedef *)

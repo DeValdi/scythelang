@@ -64,7 +64,7 @@ pub const ElseBranch = struct {
 };
 
 pub const EnumDefn = struct {
-    tag: TypeDecl,
+    tag: []const u8,
     members: []EnumMember,
 };
 
@@ -125,9 +125,9 @@ pub const FnSig = struct {
 };
 
 pub const ForStmt = struct {
-    var_defn: VarDefn,
+    var_defn: ?VarDefn,
     expr: Expr,
-    stmt: *Stmt,
+    stmt: ?*Stmt,
     scope: Scope,
 };
 
@@ -203,9 +203,14 @@ pub const Member = struct {
     name: []const u8,
 };
 
+pub const FunctionContext = struct {
+    fn_name: []const u8,
+    comp_args: []Type,
+};
+
 pub const PointerType = union(enum) {
     type: *Type,
-    @"fn": []const u8, // coroutine context of the named function
+    @"fn": FunctionContext, // coroutine context of the named function
 };
 
 pub const Primary = union(enum) {
