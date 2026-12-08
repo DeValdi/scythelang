@@ -2237,9 +2237,9 @@ test "if, for and jump statements" {
     try std.testing.expect(second_if.@"else".?.scope.stmts[0].return_stmt.value == null);
 
     const loop = stmts[11].for_stmt;
-    try std.testing.expectEqualStrings("i", loop.var_defn.name);
+    try std.testing.expectEqualStrings("i", loop.var_defn.?.name);
     try std.testing.expectEqualStrings("<", loop.expr.bin_op.op);
-    try std.testing.expectEqual(.assign_stmt, std.meta.activeTag(loop.stmt.*));
+    try std.testing.expectEqual(.assign_stmt, std.meta.activeTag(loop.stmt.?.*));
     try std.testing.expectEqual(.fn_call, std.meta.activeTag(loop.scope.stmts[0]));
     try std.testing.expectEqual(.block_stmt, std.meta.activeTag(loop.scope.stmts[1]));
 
