@@ -1,10 +1,54 @@
-struct MyStruct {
+$ Type Definitions $
+
+struct SimpleStruct {
     a: int,
     b: float,
-    c: bool,
-    d: [5]double,
-    e: *unsigned long,
-    f: SomeNamedType,
-    g: SomeNamedTypeWithGenerics<int, float>,
-    h: *ptrToCoroutine,
 }
+
+union SimpleUnion {
+    a: int,
+    b: float,
+}
+
+enum SimpleEnum {
+    A = 1u,
+    B = 2ul,
+}
+
+$ Aliases $
+
+alias ULongLong = unsigned long long
+
+$ Exports $
+
+export globalVarDefn, main
+
+$ Function Declarations $
+
+extern fn test(arg: int) void
+
+$ Function Definitions $
+
+fn main() int {
+    runnable = fn() void {
+        printf("Hello World!")
+    }
+    runnable()
+    return 0
+}
+
+$ Imports $
+
+import stdio
+
+$ Macros $
+
+cmacro byteSize(v) { sizeof(v) }
+
+$ Variable Declarations $
+
+globalVarDecl: bool
+
+$ Variable Definitions $
+
+globalVarDefn = 1.0d
