@@ -212,6 +212,7 @@ const keywords = [_][]const u8{
     "break",
     "yield",
     "continue",
+    "coinit",
     "struct",
     "union",
     "enum",
@@ -975,21 +976,23 @@ fn assignStmt(self: *Parser) BodyError!types.AssignStmt {
 /// expr_11, {ws}, "=", {ws}, expr
 const parseAssignStmt = rule(types.AssignStmt, assignStmt);
 
-fn branch(self: *Parser) BodyError!types.Branch {
-    var var_defn: ?types.VarDefn = null;
-    errdefer if (var_defn) |d| self.release(d);
-
+/// [var_defn, {ws}, ";", {ws}]  (shared by `if` / `elif` and `for`)
+fn optionalInit(self: *Parser) AllocError!?types.VarDefn {
     const save = self.pos;
-    if (try self.optional(parseVarDefn)) |d| {
+    const var_defn = (try self.optional(parseVarDefn)) orelse return null;
+    self.skipWs();
+    if (self.parseText(";")) {
         self.skipWs();
-        if (self.parseText(";")) {
-            self.skipWs();
-            var_defn = d;
-        } else {
-            self.release(d);
-            self.pos = save;
-        }
+        return var_defn;
     }
+    self.release(var_defn);
+    self.pos = save;
+    return null;
+}
+
+fn branch(self: *Parser) BodyError!types.Branch {
+    const var_defn = try self.optionalInit();
+    errdefer if (var_defn) |d| self.release(d);
 
     const cond = try self.require(parseExpr, "Expected a condition");
     errdefer self.release(cond);
@@ -1071,18 +1074,21 @@ const parseIfStmt = rule(types.IfStmt, ifStmt);
 fn forStmt(self: *Parser) BodyError!types.ForStmt {
     if (!self.parseKeyword("for")) return error.NoMatch;
     try self.require(whitespace("'for'"), .own);
-    const var_defn = try self.require(parseVarDefn, "Expected a variable definition after 'for'");
-    errdefer self.release(var_defn);
-    self.skipWs();
-    try self.require(token(";"), .own);
-    self.skipWs();
+    const var_defn = try self.optionalInit();
+    errdefer if (var_defn) |d| self.release(d);
+
     const cond = try self.require(parseExpr, "Expected a loop condition");
     errdefer self.release(cond);
+
+    var stmt: ?*types.Stmt = null;
+    errdefer if (stmt) |value| self.release(value);
+    const before = self.pos;
     self.skipWs();
-    try self.require(token(";"), .own);
-    self.skipWs();
-    const stmt = try self.requireBox(parseStmt, null);
-    errdefer self.release(stmt);
+    if (self.parseText(";")) {
+        self.skipWs();
+        stmt = try self.requireBox(parseStmt, "Expected an update statement after ';'");
+    } else self.pos = before;
+
     self.skipWs();
     const body = try self.bracedScope();
     return .{ .var_defn = var_defn, .expr = cond, .stmt = stmt, .scope = body };
@@ -1118,6 +1124,20 @@ const parseContinueStmt = jumpStmt(types.ContinueStmt, "continue");
 
 const parseYieldStmt = jumpStmt(types.YieldStmt, "yield");
 
+fn coInitStmt(self: *Parser) BodyError!types.CoInitStmt {
+    if (!self.parseKeyword("coinit")) return error.NoMatch;
+    self.skipSp();
+    try self.require(token("("), .own);
+    self.skipWs();
+    const state = try self.require(parseExpr, "Expected a coroutine state variable");
+    errdefer self.release(state);
+    self.skipWs();
+    try self.require(token(")"), .own);
+    return .{ .state = state };
+}
+
+const parseCoInitStmt = rule(types.CoInitStmt, coInitStmt);
+
 fn parseStmt(self: *Parser) ParseResult(types.Stmt) {
     return try self.parseUnion(types.Stmt, .{
         // a `{` can only start a block here, so try it first
@@ -1130,6 +1150,7 @@ fn parseStmt(self: *Parser) ParseResult(types.Stmt) {
         .{ "break_stmt", parseBreakStmt },
         .{ "continue_stmt", parseContinueStmt },
         .{ "yield_stmt", parseYieldStmt },
+        .{ "coinit_stmt", parseCoInitStmt },
         .{ "fn_call", parseFnCall },
     });
 }
@@ -2244,6 +2265,52 @@ test "if, for and jump statements" {
     try std.testing.expectEqual(.block_stmt, std.meta.activeTag(loop.scope.stmts[1]));
 
     try std.testing.expectEqualStrings("x", stmts[12].return_stmt.value.?.primary.value_ref.name);
+}
+
+test "for statements: semicolons only with init or update" {
+    const gpa = std.testing.allocator;
+    const ast = try parseOwned(gpa,
+        \\fn f() {
+        \\    for true { x = 1 }
+        \\    for i = 0; i < 3 { x = 1 }
+        \\    for i < 3; i = i + 1 { x = 1 }
+        \\    for i = 0; i < 3; i = i + 1 { }
+        \\}
+    );
+    defer freeAst(gpa, ast);
+    const stmts = ast.items[0].fn_defn.scope.stmts;
+    try std.testing.expectEqual(@as(usize, 4), stmts.len);
+    const plain = stmts[0].for_stmt;
+    try std.testing.expect(plain.var_defn == null and plain.stmt == null);
+    try std.testing.expectEqual(@as(usize, 1), plain.scope.stmts.len);
+    try std.testing.expect(stmts[1].for_stmt.var_defn != null and stmts[1].for_stmt.stmt == null);
+    try std.testing.expect(stmts[2].for_stmt.var_defn == null and stmts[2].for_stmt.stmt != null);
+    try std.testing.expect(stmts[3].for_stmt.var_defn != null and stmts[3].for_stmt.stmt != null);
+
+    try expectFailureMsg("fn f() {\n    for ;true; { }\n}\n", "line 2, column 9: Expected a loop condition");
+    try expectFailureMsg("fn f() {\n    for c; { }\n}\n", "line 3, column 1: Expected '{'");
+}
+
+test "coinit statement" {
+    const gpa = std.testing.allocator;
+    const ast = try parseOwned(gpa,
+        \\fn f(state: *g) {
+        \\    coinit(state)
+        \\    coinit ( other.state )
+        \\    coinitial = 1
+        \\}
+    );
+    defer freeAst(gpa, ast);
+    const stmts = ast.items[0].fn_defn.scope.stmts;
+    try std.testing.expectEqual(@as(usize, 3), stmts.len);
+    try std.testing.expectEqualStrings("state", stmts[0].coinit_stmt.state.primary.value_ref.name);
+    try std.testing.expectEqualStrings("state", stmts[1].coinit_stmt.state.member.name);
+    try std.testing.expectEqual(.assign_stmt, std.meta.activeTag(stmts[2]));
+
+    try expectFailureMsg("fn f() {\n    coinit s\n}\n", "line 2, column 12: Expected '('");
+    try expectFailureMsg("fn f() {\n    coinit()\n}\n", "line 2, column 12: Expected a coroutine state variable");
+    try expectFailureMsg("fn f() {\n    coinit(s\n}\n", "line 3, column 1: Expected ')'");
+    try expectFailureMsg("coinit = 1\n", "line 1, column 1: " ++ no_match);
 }
 
 test "exports and trailing commas" {

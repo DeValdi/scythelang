@@ -54,6 +54,10 @@ pub const CharLit = struct {
     value: []const u8,
 };
 
+pub const CoInitStmt = struct {
+    state: Expr, // coroutine state variable
+};
+
 pub const ContinueStmt = struct {
     index: ?Expr,
 };
@@ -237,6 +241,7 @@ pub const Stmt = union(enum) {
     break_stmt: BreakStmt,
     continue_stmt: ContinueStmt,
     yield_stmt: YieldStmt,
+    coinit_stmt: CoInitStmt,
     fn_call: FnCall,
     block_stmt: BlockStmt,
 };
@@ -277,6 +282,8 @@ pub const Type = union(enum) {
     pointer: PointerType,
     array: ArrayType,
     @"fn": FnSig,
+    co_union: []VarDecl,
+    co_struct: []VarDecl,
 };
 
 pub const TypeDecl = struct {

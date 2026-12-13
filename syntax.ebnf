@@ -20,7 +20,7 @@ keyword
     | "fn"
     | "extern"
     | "import" | "export"
-    | "break" | "yield" | "continue"
+    | "break" | "yield" | "continue" | "coinit"
     | "struct" | "union" | "enum"
     | "smacro" | "cmacro"
     | "if" | "elif" | "else"
@@ -156,6 +156,7 @@ stmt
     | break_stmt
     | continue_stmt
     | yield_stmt
+    | coinit_stmt
     | fn_call
     | block_stmt;
 scope = {ws}, [ stmt, { sep, stmt }, {ws} ]; (* statements separated by newlines *)
@@ -166,7 +167,7 @@ if_stmt = "if", ws, {ws}, [var_defn, {ws}, ";", {ws}], expr, {ws}, "{", scope, "
         , {{ws}, "elif", ws, {ws}, [var_defn, {ws}, ";", {ws}], expr, {ws}, "{", scope, "}"} (* so may elif *)
         , [{ws},"else", [ws, {ws}, var_defn, {ws}, ";"], {ws}, "{", scope, "}"] (* so may else *); 
 
-for_stmt = "for", ws, {ws}, var_defn, {ws}, ";", {ws}, expr, {ws}, ";", {ws}, stmt, {ws}, "{", scope, "}"; (* semicolons are mandatory; <stmt> can be ANY statement *)
+for_stmt = "for", ws, {ws}, [var_defn, {ws}, ";", {ws}], expr, {ws}, [";", {ws}, stmt, {ws}], "{", scope, "}"; (* a semicolon is required if and only if the definition / update statement is given; <stmt> can be ANY statement *)
 
 return_stmt = "return", [sp, {sp}, expr]; (* return value may be omitted for void-returning function *)
 
@@ -175,6 +176,8 @@ break_stmt = "break", [sp, {sp}, expr]; (* accepts index for nested loops *)
 continue_stmt = "continue", [sp, {sp}, expr]; (* accepts index for nested loops *)
 
 yield_stmt = "yield", [sp, {sp}, expr]; (* yield value may be omitted for void-returning function *)
+
+coinit_stmt = "coinit", {sp}, "(", {ws}, expr, {ws}, ")"; (* resets a coroutine state variable, i.e. sets its line member to zero *)
 
 macro_arg 
     = { (enc_char - ("(" | ")" | "," | backslash))
