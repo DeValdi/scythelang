@@ -15,7 +15,7 @@ pub fn main(init: std.process.Init) !void {
 
     const ast = try parser.parseAbstractSyntaxTree();
     switch (ast) {
-        .success => |value| util.dump(value),
+        .success => {}, // |value| util.dump(value),
         .failure => |value| {
             std.debug.print("error: {s}\n", .{value});
             std.process.exit(1);

@@ -6,8 +6,8 @@ struct LinkedList<TData> {
     next: *LinkedList<TData>
 }
 
-fn init<TData>(elem: TData) LinkedList<TData> {
-    return LinkedList<TData>{
+fn init<TData>(list: *LinkedList<TData>, elem: TData) void {
+    *list = LinkedList<TData>{
         data = elem,
         next = null,
     }
@@ -27,7 +27,7 @@ fn add<TData>(list: *LinkedList<TData>, elem: TData) void {
 }
 
 fn iterate<TData>(list: *LinkedList<TData>) *TData {
-    saved_list: LinkedList<TData>
+    saved_list: *LinkedList<TData>
     saved_list = list
     for true {
         if saved_list == null {
@@ -40,18 +40,18 @@ fn iterate<TData>(list: *LinkedList<TData>) *TData {
 
 fn main() void {
     list: LinkedList<int>
-    list = init<int>(0)
+    init<int>(&list, 0)
     
     for i = 1; i <= 7; i = i + 1 {
         add<int>(&list, i)
     }
 
     state: *iterate<int>
-    coinit(&state)
+    coinit(state)
     for true {
         p = iterate<int>(&state, &list)
         if p == null {
-            break
+            break -1
         }
         printf("%d\n", *p)
     }

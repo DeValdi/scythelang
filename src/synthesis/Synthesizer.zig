@@ -102,17 +102,23 @@ const VariableScope = struct {
                 .type = v,
             });
         }
-        if (self.scopes.items.len > 0) {
-            var scopes = std.ArrayList(types.VarDecl).empty;
-            for (self.scopes.items, 0..) |s, i| {
+        var scopes = std.ArrayList(types.VarDecl).empty;
+        for (self.scopes.items, 0..) |s, i| {
+            const scope = try s.bake(allocator);
+            if (scope.co_struct.len > 0) { // avoid empty struct due to not being ISO C
                 try scopes.append(allocator, .{
                     .name = try std.fmt.allocPrint(allocator, "branch$${d}", .{i}),
-                    .type = try s.bake(allocator),
+                    .type = scope,
                 });
             }
-            try members.append(allocator, .{ .name = "", .type = .{
-                .co_union = scopes.items,
-            } });
+        }
+        if (scopes.items.len > 0) { // avoid empty union due to not being ISO C
+            try members.append(allocator, .{
+                .name = "",
+                .type = .{
+                    .co_union = scopes.items,
+                },
+            });
         }
         return .{
             .co_struct = members.items,
@@ -134,15 +140,22 @@ const ScopeInfo = struct {
     var_scope: *const VariableScope,
     var_path: *VariablePath,
 
+    yield_ctr: *usize,
+
     fn init(allocator: std.mem.Allocator, is_macro: bool, is_coroutine: bool, var_scope: *const VariableScope) error{OutOfMemory}!ScopeInfo {
         const var_path = try allocator.create(VariablePath);
         var_path.* = .empty;
         try var_path.append(allocator, .{});
+
+        const yield_ctr = try allocator.create(usize);
+        yield_ctr.* = 1;
+
         return .{
             .is_macro = is_macro,
             .is_coroutine = is_coroutine,
             .var_scope = var_scope,
             .var_path = var_path,
+            .yield_ctr = yield_ctr,
         };
     }
 
@@ -155,6 +168,7 @@ const ScopeInfo = struct {
             .last_is_loop = is_loop,
             .var_scope = self.var_scope,
             .var_path = self.var_path,
+            .yield_ctr = self.yield_ctr,
         };
     }
 
@@ -207,6 +221,14 @@ const ScopeInfo = struct {
         } else {
             return var_name;
         }
+    }
+
+    fn getJmpLblName(self: *const @This(), allocator: std.mem.Allocator, limit: usize) error{OutOfMemory}![]const u8 {
+        var scope_path_builder = std.ArrayList(u8).empty;
+        for (self.var_path.items[0..limit]) |*e| {
+            try scope_path_builder.print(allocator, "${d}", .{e.scope_index});
+        }
+        return scope_path_builder.items;
     }
 };
 
@@ -812,7 +834,7 @@ fn synthesizeFnDefn(self: *@This(), fn_defn: *const types.FnDefn, is_lambda: boo
             .type = .{ .int = .int },
         });
         try prepended.appendSlice(self.allocator, state_type.co_struct);
-        util.dump(state_type);
+        // util.dump(state_type);
 
         const raw_state_name = try std.fmt.allocPrint(self.allocator, "State$${s}", .{fn_defn.name});
         const gen_state_name = try self.createParameterizedName(
@@ -830,7 +852,7 @@ fn synthesizeFnDefn(self: *@This(), fn_defn: *const types.FnDefn, is_lambda: boo
         if (!self.uses_coroutines) {
             try self.util_macro_section.append("#define co$$Begin switch((*co$$State).line) {{ case 0:;{s}", .{self.newline_text}, 1);
             try self.util_macro_section.append("#define co$$Finish }}{s}", .{self.newline_text}, 1);
-            try self.util_macro_section.append("#define co$$Return(v) do {{ (*co$$State).line = __LINE__; return v; case __LINE__:; }} while (0){s}", .{self.newline_text}, 1);
+            try self.util_macro_section.append("#define co$$Return(i, v) do {{ (*co$$State).line = i; return v; case i:; }} while (0){s}", .{self.newline_text}, 1);
             self.uses_coroutines = true;
         }
 
@@ -903,6 +925,12 @@ fn synthesizeFnDefn(self: *@This(), fn_defn: *const types.FnDefn, is_lambda: boo
 }
 
 fn synthesizeScope(self: *@This(), scope: *const types.Scope, scopes: ScopeInfo, indent: usize, section: *Section) error{OutOfMemory}!void {
+    const scopePath = try scopes.getJmpLblName(self.allocator, scopes.var_path.items.len - 1);
+    try section.append("$continue{s}:", .{scopePath}, indent);
+    if (scopes.is_macro) {
+        try section.append("\\", .{}, 0);
+    }
+    try section.append("{s}", .{self.newline_text}, 0);
     for (scope.stmts) |*stmt| {
         try section.append("", .{}, indent);
         if (try self.synthesizeStmt(stmt, scopes, indent, section)) {
@@ -913,6 +941,11 @@ fn synthesizeScope(self: *@This(), scope: *const types.Scope, scopes: ScopeInfo,
         }
         try section.append("{s}", .{self.newline_text}, 0);
     }
+    try section.append("$break{s}:", .{scopePath}, indent);
+    if (scopes.is_macro) {
+        try section.append("\\", .{}, 0);
+    }
+    try section.append("{s}", .{self.newline_text}, 0);
 }
 
 fn synthesizeStmt(self: *@This(), stmt: *const types.Stmt, scopes: ScopeInfo, indent: usize, section: *Section) error{OutOfMemory}!bool {
@@ -1045,15 +1078,23 @@ fn synthesizeStmt(self: *@This(), stmt: *const types.Stmt, scopes: ScopeInfo, in
             return true;
         },
         .var_decl => |*var_decl| {
-            try self.synthesizeType(&var_decl.type, 0, section);
-            try section.append(" {s}", .{var_decl.name}, 0);
-            scopes.addVar();
-            return true;
+            if (scopes.is_coroutine) {
+                try section.append("/* skipped declaration of {s} */", .{var_decl.name}, 0);
+                return false;
+            } else {
+                try self.synthesizeType(&var_decl.type, 0, section);
+                try section.append(" {s}", .{var_decl.name}, 0);
+                scopes.addVar();
+                return true;
+            }
         },
         .yield_stmt => |*yield_stmt| {
-            try section.append("co$$Return(", .{}, 0);
+            try section.append("co$$Return({d},", .{scopes.yield_ctr.*}, 0);
+            scopes.yield_ctr.* += 1;
             if (yield_stmt.value) |*v| {
+                try section.append(" (", .{}, 0);
                 try self.synthesizeExpr(v, scopes, section);
+                try section.append(")", .{}, 0);
             }
             try section.append(")", .{}, 0);
             return true;
@@ -1119,7 +1160,9 @@ fn collectVariables(self: *@This(), scope: *const types.Scope, var_scope: *Varia
         switch (stmt) {
             .assign_stmt => |*assign_stmt| switch (assign_stmt.target) {
                 .primary => |*primary| switch (primary.*) {
-                    .value_ref => |*value_ref| try var_scope.addVar(self.allocator, value_ref.name, try self.getExprType(&assign_stmt.value)),
+                    .value_ref => |*value_ref| {
+                        try var_scope.addVar(self.allocator, value_ref.name, try self.getExprType(&assign_stmt.value));
+                    },
                     else => {},
                 },
                 else => {},
@@ -1155,6 +1198,9 @@ fn collectVariables(self: *@This(), scope: *const types.Scope, var_scope: *Varia
                     }
                     try self.collectVariables(&else_branch.scope, try new_var_scope.pushScope(self.allocator));
                 }
+            },
+            .var_decl => |*var_decl| {
+                try var_scope.addVar(self.allocator, var_decl.name, var_decl.type);
             },
             else => {},
         }
@@ -1300,12 +1346,7 @@ fn getExprType(self: *@This(), expr: *const types.Expr) error{OutOfMemory}!types
                     .comp_args = &.{},
                 } },
             },
-            .value_ref => |*value_ref| .{
-                .named = .{
-                    .name = value_ref.name,
-                    .comp_args = value_ref.comp_args,
-                },
-            },
+            .value_ref => .void,
         },
         .un_op => |*un_op| {
             const base_type = try self.getExprType(un_op.expr);
@@ -1378,34 +1419,25 @@ fn synthesizeVarDefn(self: *@This(), var_defn: *const types.VarDefn, scopes: ?Sc
     try self.synthesizeExpr(&var_defn.value, scopes, section);
 }
 
-fn synthesizeJump(self: *@This(), comptime stmt: []const u8, index_expr: *const ?types.Expr, scopes: ScopeInfo, indent: usize, section: *Section) error{OutOfMemory}!bool {
-    const fmt = "goto " ++ stmt ++ "${d}";
+fn synthesizeJump(self: *@This(), comptime kind: []const u8, index_expr: *const ?types.Expr, scopes: ScopeInfo, indent: usize, section: *Section) error{OutOfMemory}!bool {
+    const goto_fmt = "goto $" ++ kind ++ "{s}";
     const num_scopes = scopes.var_path.items.len;
     if (index_expr.*) |*index| {
-        switch (index.*) {
-            .primary => |*primary| switch (primary.*) {
-                .literal => |*lit| switch (lit.*) {
-                    .int => |*int_lit| {
-                        try section.append(fmt, .{std.fmt.parseInt(usize, int_lit.value, 0) catch unreachable}, 0);
-                        return true;
-                    },
-                    else => {},
-                },
-                else => {},
-            },
-            else => {},
-        }
-        try section.append("switch (", .{}, indent);
+        try section.append("switch (", .{}, 0);
         try self.synthesizeExpr(index, scopes, section);
         try section.append(") {{{s}", .{self.newline_text}, 0);
-        for (0..num_scopes) |i| {
-            try section.append("case  {d}: " ++ fmt ++ ";{s}", .{ 1 + i, i, self.newline_text }, indent + 1);
-            try section.append("case -{d}: " ++ fmt ++ ";{s}", .{ 1 + i, num_scopes - (1 + i), self.newline_text }, indent + 1);
+        for (1..num_scopes + 1) |i| {
+            try section.append("case  {d}: " ++ goto_fmt ++ ";{s}", .{ i, try scopes.getJmpLblName(self.allocator, i - 1), self.newline_text }, indent + 1);
+            try section.append("case -{d}: " ++ goto_fmt ++ ";{s}", .{ i, try scopes.getJmpLblName(self.allocator, num_scopes - i), self.newline_text }, indent + 1);
         }
         try section.append("}}", .{}, indent);
         return false;
     } else {
-        try section.append(fmt, .{num_scopes - 1}, indent);
+        if (scopes.last_is_loop) {
+            try section.append(kind, .{}, 0);
+        } else {
+            try section.append(goto_fmt, .{try scopes.getJmpLblName(self.allocator, num_scopes - 1)}, 0);
+        }
         return true;
     }
 }
