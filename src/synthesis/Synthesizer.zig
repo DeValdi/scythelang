@@ -124,6 +124,20 @@ const VariableScope = struct {
             .co_struct = members.items,
         };
     }
+
+    fn getType(self: *const @This(), var_name: []const u8) ?types.Type {
+        var value = self.locals.get(var_name);
+        if (value) |v| {
+            return v;
+        }
+        for (self.scopes.items) |*s| {
+            value = s.getType(var_name);
+            if (value) |v| {
+                return v;
+            }
+        }
+        return .void;
+    }
 };
 
 const VariablePathElem = struct {
@@ -367,7 +381,7 @@ fn synthesizeTypeDefn(self: *@This(), defn: *const types.TypeDefn, indent: usize
             var enum_type: ?types.IntType = null;
             for (value.members) |*member| {
                 if (member.value) |*expr| {
-                    switch (try self.getExprType(expr)) {
+                    switch (try self.getExprType(expr, null)) {
                         .int => |*member_int_type| {
                             if (enum_type) |*enum_type_value| {
                                 enum_type = matchIntTypes(enum_type_value.*, member_int_type.*);
@@ -911,12 +925,28 @@ fn synthesizeFnDefn(self: *@This(), fn_defn: *const types.FnDefn, is_lambda: boo
         try defn_section.append("\\", .{}, 0);
     }
     try defn_section.append("{s}", .{self.newline_text}, 0);
+
+    try self.synthesizeLbl("continue", false, scopes, 2, defn_section);
+    try defn_section.append("", .{}, 2);
+    if (is_macro) {
+        try defn_section.append("\\", .{}, 0);
+    }
+    try defn_section.append("{s}", .{self.newline_text}, 0);
+
     try self.synthesizeScope(
         &fn_defn.scope,
         scopes,
         2,
         defn_section,
     );
+
+    try defn_section.append("", .{}, 2);
+    if (is_macro) {
+        try defn_section.append("\\", .{}, 0);
+    }
+    try defn_section.append("{s}", .{self.newline_text}, 0);
+    try self.synthesizeLbl("break", false, scopes, 2, defn_section);
+
     try defn_section.append("", .{}, 1);
     if (is_coroutine) {
         try defn_section.append("co$$Finish ", .{}, 0);
@@ -924,13 +954,18 @@ fn synthesizeFnDefn(self: *@This(), fn_defn: *const types.FnDefn, is_lambda: boo
     try defn_section.append("}}{s}", .{self.newline_text}, 0);
 }
 
-fn synthesizeScope(self: *@This(), scope: *const types.Scope, scopes: ScopeInfo, indent: usize, section: *Section) error{OutOfMemory}!void {
+fn synthesizeLbl(self: *@This(), comptime lbl: []const u8, is_if: bool, scopes: ScopeInfo, indent: usize, section: *Section) error{OutOfMemory}!void {
     const scopePath = try scopes.getJmpLblName(self.allocator, scopes.var_path.items.len - 1);
-    try section.append("$continue{s}:", .{scopePath}, indent);
-    if (scopes.is_macro) {
-        try section.append("\\", .{}, 0);
+    try section.append("$" ++ lbl ++ "{s}:;", .{scopePath}, indent);
+    if (!is_if) {
+        if (scopes.is_macro) {
+            try section.append("\\", .{}, 0);
+        }
+        try section.append("{s}", .{self.newline_text}, 0);
     }
-    try section.append("{s}", .{self.newline_text}, 0);
+}
+
+fn synthesizeScope(self: *@This(), scope: *const types.Scope, scopes: ScopeInfo, indent: usize, section: *Section) error{OutOfMemory}!void {
     for (scope.stmts) |*stmt| {
         try section.append("", .{}, indent);
         if (try self.synthesizeStmt(stmt, scopes, indent, section)) {
@@ -941,11 +976,6 @@ fn synthesizeScope(self: *@This(), scope: *const types.Scope, scopes: ScopeInfo,
         }
         try section.append("{s}", .{self.newline_text}, 0);
     }
-    try section.append("$break{s}:", .{scopePath}, indent);
-    if (scopes.is_macro) {
-        try section.append("\\", .{}, 0);
-    }
-    try section.append("{s}", .{self.newline_text}, 0);
 }
 
 fn synthesizeStmt(self: *@This(), stmt: *const types.Stmt, scopes: ScopeInfo, indent: usize, section: *Section) error{OutOfMemory}!bool {
@@ -976,8 +1006,11 @@ fn synthesizeStmt(self: *@This(), stmt: *const types.Stmt, scopes: ScopeInfo, in
                 try section.append("\\", .{}, 0);
             }
             try section.append("{s}", .{self.newline_text}, indent);
-            try self.synthesizeScope(&block_stmt.scope, try scopes.pushScope(self.allocator, false), indent + 1, section);
+            const new_scopes = try scopes.pushScope(self.allocator, false);
+            try self.synthesizeLbl("continue", false, new_scopes, indent + 1, section);
+            try self.synthesizeScope(&block_stmt.scope, new_scopes, indent + 1, section);
             scopes.popScope();
+            try self.synthesizeLbl("break", false, scopes, indent + 1, section);
             try section.append("}}{s}", .{self.newline_text}, indent);
         },
         .break_stmt => |*break_stmt| {
@@ -1015,18 +1048,31 @@ fn synthesizeStmt(self: *@This(), stmt: *const types.Stmt, scopes: ScopeInfo, in
                 try section.append("\\", .{}, 0);
             }
             try section.append("{s}", .{self.newline_text}, 0);
+
             try self.synthesizeScope(&for_stmt.scope, new_scopes, indent + 1, section);
+            try self.synthesizeLbl("continue", false, new_scopes, indent + 1, section);
+
+            try section.append("}}", .{}, indent);
+            if (scopes.is_macro) {
+                try section.append("\\", .{}, 0);
+            }
+            try section.append("{s}", .{self.newline_text}, 0);
+
+            try self.synthesizeLbl("break", false, scopes, indent, section);
+            try section.append("", .{}, indent);
+
             scopes.popScope();
-            try section.append("}};", .{}, indent);
         },
         .if_stmt => |*if_stmt| {
-            var new_scopes = scopes;
+            try section.append("{{ ", .{}, 0);
+            const new_scopes = try scopes.pushScope(self.allocator, false);
+            try self.synthesizeLbl("continue", true, new_scopes, 0, section);
+
             if (if_stmt.@"if".var_defn) |*if_defn| {
-                try section.append("{{ ", .{}, 0);
-                new_scopes = try new_scopes.pushScope(self.allocator, false);
                 try self.synthesizeVarDefn(if_defn, new_scopes, section);
                 try section.append("; ", .{}, 0);
             }
+
             try section.append("if (", .{}, 0);
             try self.synthesizeExpr(&if_stmt.@"if".expr, scopes, section);
             try section.append(") {{", .{}, 0);
@@ -1034,40 +1080,58 @@ fn synthesizeStmt(self: *@This(), stmt: *const types.Stmt, scopes: ScopeInfo, in
                 try section.append("\\", .{}, 0);
             }
             try section.append("{s}", .{self.newline_text}, 0);
-            try self.synthesizeScope(&if_stmt.@"if".scope, try new_scopes.pushScope(self.allocator, false), indent + 1, section);
+            const if_scopes = try new_scopes.pushScope(self.allocator, false);
+
+            try self.synthesizeLbl("continue", false, new_scopes, indent + 1, section);
+            try self.synthesizeScope(&if_stmt.@"if".scope, if_scopes, indent + 1, section);
+            try self.synthesizeLbl("break", false, new_scopes, indent + 1, section);
+
             new_scopes.popScope();
-            try section.append("}}", .{}, indent);
+            try section.append("}} ", .{}, indent);
+
             if (if_stmt.elif.len > 0 or if_stmt.@"else" != null) {
-                try section.append(" else {{", .{}, 0);
+                try section.append("else {{", .{}, 0);
                 if (scopes.is_macro) {
                     try section.append("\\", .{}, 0);
                 }
                 try section.append("{s}", .{self.newline_text}, 0);
-                try section.append("", .{}, indent + 1);
-                if (if_stmt.elif.len == 0) {
-                    if (if_stmt.@"else".?.var_defn) |*else_defn| {
-                        try self.synthesizeVarDefn(else_defn, new_scopes, section);
-                        try section.append(";{s}", .{self.newline_text}, 0);
-                    }
-                    new_scopes = try new_scopes.pushScope(self.allocator, false);
-                    try self.synthesizeScope(&if_stmt.@"else".?.scope, new_scopes, indent + 1, section);
-                    new_scopes.popScope();
-                } else {
+                const else_scopes = try new_scopes.pushScope(self.allocator, false);
+
+                try self.synthesizeLbl("continue", false, else_scopes, indent + 1, section);
+                if (if_stmt.elif.len > 0) {
+                    try section.append("", .{}, indent + 1);
                     _ = try self.synthesizeStmt(&.{
                         .if_stmt = .{
                             .@"if" = if_stmt.elif[0],
                             .elif = if_stmt.elif[1..],
                             .@"else" = if_stmt.@"else",
                         },
-                    }, new_scopes, indent + 1, section);
+                    }, else_scopes, indent + 1, section);
+                    if (scopes.is_macro) {
+                        try section.append("\\", .{}, 0);
+                    }
                     try section.append("{s}", .{self.newline_text}, 0);
+                } else {
+                    if (if_stmt.@"else".?.var_defn) |*else_defn| {
+                        try section.append("", .{}, indent + 1);
+                        try self.synthesizeVarDefn(else_defn, else_scopes, section);
+                        try section.append(";", .{}, 0);
+                        if (scopes.is_macro) {
+                            try section.append("\\", .{}, 0);
+                        }
+                        try section.append("{s}", .{self.newline_text}, 0);
+                    }
+                    try self.synthesizeScope(&if_stmt.@"else".?.scope, else_scopes, indent + 1, section);
                 }
-                try section.append("}}", .{}, indent);
-            }
-            if (if_stmt.@"if".var_defn) |_| {
+                try self.synthesizeLbl("break", false, scopes, indent + 1, section);
+
                 new_scopes.popScope();
-                try section.append(" }}", .{}, 0);
+                try section.append("}} ", .{}, indent);
             }
+
+            try self.synthesizeLbl("break", true, new_scopes, 0, section);
+            scopes.popScope();
+            try section.append(" }}", .{}, 0);
         },
         .return_stmt => |*ret_stmt| {
             try section.append("return", .{}, 0);
@@ -1155,55 +1219,64 @@ fn isCoroutine(self: *@This(), scope: *const types.Scope) bool {
     return false;
 }
 
-fn collectVariables(self: *@This(), scope: *const types.Scope, var_scope: *VariableScope) error{OutOfMemory}!void {
-    for (scope.stmts) |stmt| {
-        switch (stmt) {
-            .assign_stmt => |*assign_stmt| switch (assign_stmt.target) {
-                .primary => |*primary| switch (primary.*) {
-                    .value_ref => |*value_ref| {
-                        try var_scope.addVar(self.allocator, value_ref.name, try self.getExprType(&assign_stmt.value));
-                    },
-                    else => {},
+fn collectVariablesStmt(self: *@This(), stmt: *const types.Stmt, var_scope: *VariableScope) error{OutOfMemory}!void {
+    switch (stmt.*) {
+        .assign_stmt => |*assign_stmt| switch (assign_stmt.target) {
+            .primary => |*primary| switch (primary.*) {
+                .value_ref => |*value_ref| {
+                    try var_scope.addVar(self.allocator, value_ref.name, try self.getExprType(&assign_stmt.value, var_scope));
                 },
                 else => {},
             },
-            .block_stmt => |*block_stmt| {
-                try self.collectVariables(&block_stmt.scope, try var_scope.pushScope(self.allocator));
-            },
-            .for_stmt => |*for_stmt| {
-                const new_var_scope = try var_scope.pushScope(self.allocator);
-                if (for_stmt.var_defn) |*var_defn| {
-                    try new_var_scope.addVar(self.allocator, var_defn.name, try self.getExprType(&var_defn.value));
-                }
-                try self.collectVariables(&for_stmt.scope, new_var_scope);
-            },
-            .if_stmt => |*if_stmt| {
-                var new_var_scope = var_scope;
-                if (if_stmt.@"if".var_defn) |*if_defn| {
-                    new_var_scope = try new_var_scope.pushScope(self.allocator);
-                    try new_var_scope.addVar(self.allocator, if_defn.name, try self.getExprType(&if_defn.value));
-                }
-                try self.collectVariables(&if_stmt.@"if".scope, try new_var_scope.pushScope(self.allocator));
-                for (if_stmt.elif) |*elif_branch| {
-                    if (elif_branch.var_defn) |*elif_defn| {
-                        new_var_scope = try new_var_scope.pushScope(self.allocator);
-                        try new_var_scope.addVar(self.allocator, elif_defn.name, try self.getExprType(&elif_defn.value));
-                    }
-                    try self.collectVariables(&elif_branch.scope, try new_var_scope.pushScope(self.allocator));
-                }
-                if (if_stmt.@"else") |*else_branch| {
-                    if (else_branch.var_defn) |*else_defn| {
-                        new_var_scope = try new_var_scope.pushScope(self.allocator);
-                        try new_var_scope.addVar(self.allocator, else_defn.name, try self.getExprType(&else_defn.value));
-                    }
-                    try self.collectVariables(&else_branch.scope, try new_var_scope.pushScope(self.allocator));
-                }
-            },
-            .var_decl => |*var_decl| {
-                try var_scope.addVar(self.allocator, var_decl.name, var_decl.type);
-            },
             else => {},
-        }
+        },
+        .block_stmt => |*block_stmt| {
+            try self.collectVariables(&block_stmt.scope, try var_scope.pushScope(self.allocator));
+        },
+        .for_stmt => |*for_stmt| {
+            const new_var_scope = try var_scope.pushScope(self.allocator);
+            if (for_stmt.var_defn) |*var_defn| {
+                try new_var_scope.addVar(self.allocator, var_defn.name, try self.getExprType(&var_defn.value, var_scope));
+            }
+            try self.collectVariables(&for_stmt.scope, new_var_scope);
+        },
+        .if_stmt => |*if_stmt| {
+            const new_var_scope = try var_scope.pushScope(self.allocator);
+
+            if (if_stmt.@"if".var_defn) |*if_defn| {
+                try new_var_scope.addVar(self.allocator, if_defn.name, try self.getExprType(&if_defn.value, new_var_scope));
+            }
+            const if_var_scope = try new_var_scope.pushScope(self.allocator);
+            try self.collectVariables(&if_stmt.@"if".scope, if_var_scope);
+
+            if (if_stmt.elif.len > 0 or if_stmt.@"else" != null) {
+                const else_var_scope = try new_var_scope.pushScope(self.allocator);
+                if (if_stmt.elif.len > 0) {
+                    try self.collectVariablesStmt(&.{
+                        .if_stmt = .{
+                            .@"if" = if_stmt.elif[0],
+                            .elif = if_stmt.elif[1..],
+                            .@"else" = if_stmt.@"else",
+                        },
+                    }, else_var_scope);
+                } else {
+                    if (if_stmt.@"else".?.var_defn) |*else_defn| {
+                        try else_var_scope.addVar(self.allocator, else_defn.name, try self.getExprType(&else_defn.value, new_var_scope));
+                    }
+                    try self.collectVariables(&if_stmt.@"else".?.scope, else_var_scope);
+                }
+            }
+        },
+        .var_decl => |*var_decl| {
+            try var_scope.addVar(self.allocator, var_decl.name, var_decl.type);
+        },
+        else => {},
+    }
+}
+
+fn collectVariables(self: *@This(), scope: *const types.Scope, var_scope: *VariableScope) error{OutOfMemory}!void {
+    for (scope.stmts) |*stmt| {
+        try self.collectVariablesStmt(stmt, var_scope);
     }
 }
 
@@ -1232,30 +1305,32 @@ fn matchIntTypes(int_type_0: types.IntType, int_type_1: types.IntType) types.Int
     }
 }
 
-fn getExprType(self: *@This(), expr: *const types.Expr) error{OutOfMemory}!types.Type {
+fn getExprType(self: *@This(), expr: *const types.Expr, var_scope: ?*const VariableScope) error{OutOfMemory}!types.Type {
     switch (expr.*) {
         .bin_op => |*bin_op| {
-            const base_type_0 = try self.getExprType(bin_op.expr0);
-            const base_type_1 = try self.getExprType(bin_op.expr1);
+            const base_type_0 = try self.getExprType(bin_op.expr0, var_scope);
+            const base_type_1 = try self.getExprType(bin_op.expr1, var_scope);
             if (base_type_0 == .double or base_type_1 == .double) {
                 return .double;
             }
             if (base_type_0 == .float or base_type_1 == .float) {
                 return .float;
             }
-            switch (base_type_0) {
+            return switch (base_type_0) {
                 .int => |*int_type_0| switch (base_type_1) {
-                    .int => |*int_type_1| {
-                        return .{ .int = matchIntTypes(int_type_0.*, int_type_1.*) };
-                    },
-                    else => return .void,
+                    .int => |*int_type_1| .{ .int = matchIntTypes(int_type_0.*, int_type_1.*) },
+                    else => .void,
                 },
-                else => return .void,
-            }
+                .bool => switch (base_type_1) {
+                    .bool => .bool,
+                    else => .void,
+                },
+                else => .void,
+            };
         },
         .cast => |*cast| return cast.type,
         .index => |*index| {
-            const base_type = try self.getExprType(index.base);
+            const base_type = try self.getExprType(index.base, var_scope);
             switch (base_type) {
                 .array => |*arr_type| return arr_type.type.*,
                 .pointer => |*ptr_type| return ptr_type.type.*,
@@ -1263,7 +1338,7 @@ fn getExprType(self: *@This(), expr: *const types.Expr) error{OutOfMemory}!types
             }
         },
         .member => |*member| {
-            const base_type = try self.getExprType(member.base);
+            const base_type = try self.getExprType(member.base, var_scope);
             switch (base_type) {
                 .named => |*type_ref| {
                     if (self.named_type_members.get(type_ref.name)) |members| {
@@ -1279,7 +1354,7 @@ fn getExprType(self: *@This(), expr: *const types.Expr) error{OutOfMemory}!types
             }
         },
         .fn_call => |*fn_call| {
-            return switch (try self.getExprType(fn_call.callee)) {
+            return switch (try self.getExprType(fn_call.callee, var_scope)) {
                 .named => |*value_ref| .{ .named = .{
                     .name = try std.fmt.allocPrint(self.allocator, "RetType$${s}", .{value_ref.name}),
                     .comp_args = value_ref.comp_args,
@@ -1289,7 +1364,7 @@ fn getExprType(self: *@This(), expr: *const types.Expr) error{OutOfMemory}!types
             };
         },
         .primary => |*primary| return switch (primary.*) {
-            .expr => |inner| self.getExprType(inner),
+            .expr => |inner| self.getExprType(inner, var_scope),
             .lambda => |*lambda| types.Type{
                 .pointer = .{
                     .type = &(try self.allocator.dupe(types.Type, &.{
@@ -1316,7 +1391,7 @@ fn getExprType(self: *@This(), expr: *const types.Expr) error{OutOfMemory}!types
                                 },
                             } },
                         }))[0],
-                        .type = &(try self.allocator.dupe(types.Type, &.{try self.getExprType(&array_lit.values[0])}))[0],
+                        .type = &(try self.allocator.dupe(types.Type, &.{try self.getExprType(&array_lit.values[0], null)}))[0],
                     },
                 },
                 .bool => types.Type{ .bool = {} },
@@ -1346,10 +1421,17 @@ fn getExprType(self: *@This(), expr: *const types.Expr) error{OutOfMemory}!types
                     .comp_args = &.{},
                 } },
             },
-            .value_ref => .void,
+            .value_ref => |value_ref| {
+                if (var_scope) |vs| {
+                    if (vs.getType(value_ref.name)) |t| {
+                        return t;
+                    }
+                }
+                return .void;
+            },
         },
         .un_op => |*un_op| {
-            const base_type = try self.getExprType(un_op.expr);
+            const base_type = try self.getExprType(un_op.expr, var_scope);
             return switch (un_op.op[0]) {
                 '&' => .{ .pointer = .{
                     .type = &(try self.allocator.dupe(types.Type, &.{base_type}))[0],
