@@ -27,11 +27,12 @@ fn add<TData>(list: *LinkedList<TData>, elem: TData) void {
 fn iterate<TData>(list: *LinkedList<TData>) *TData {
     saved_list = list
     for true {
-        for saved_list == null {
+        if saved_list != null {
+            yield &(*saved_list).data
+            saved_list = (*saved_list).next
+        } else {
             yield null
         }
-        yield &(*saved_list).data
-        saved_list = (*saved_list).next
     }
 }
 
@@ -50,11 +51,16 @@ fn main() void {
             break -3
         } elif v = *p + 1; true {
             printf("%d + 1 = %d\n", *p, v)
-        } else w = "This should never print\n"; {
+        } else w = "This should never print.\n"; {
             printf(w)
         }
     }
-    printf("Done printing.\n")
+
+    reportDone = fn(action: *char) void {
+        printf("Done %s.\n", action)
+    }
+
+    reportDone("printing")
 }
 
 export main
