@@ -1,0 +1,7 @@
+import stdio
+
+fn main() void {
+    printf("Hello World!\n")
+}
+
+export main

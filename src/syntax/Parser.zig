@@ -187,14 +187,27 @@ fn nameParser(comptime what: []const u8, comptime lex: fn (*Parser) ?[]const u8)
 }
 
 /// type_name = upper, rest
+/// Finishes a name that spans `start..end`: names must not contain a double
+/// underscore (it separates the parts of generated C names).
+fn finishName(self: *Parser, start: usize, end: usize) ?[]const u8 {
+    const name = self.source[start..end];
+    if (std.mem.indexOf(u8, name, "__")) |at| {
+        self.pos = start + at;
+        self.proposeError("Names must not contain a double underscore", .normal);
+        self.pos = start;
+        return null;
+    }
+    self.pos = end;
+    return name;
+}
+
 fn parseTypeName(self: *Parser) ?[]const u8 {
     const src = self.source;
     const start = self.pos;
     if (start >= src.len or src[start] < 'A' or src[start] > 'Z') return null;
     var end = start + 1;
     while (end < src.len and isIdentChar(src[end])) end += 1;
-    self.pos = end;
-    return src[start..end];
+    return self.finishName(start, end);
 }
 
 const typeNameItem = nameParser("type name", parseTypeName);
@@ -258,8 +271,7 @@ fn parseValueName(self: *Parser) ?[]const u8 {
     for (keywords) |kw| {
         if (std.mem.eql(u8, kw, name)) return null;
     }
-    self.pos = end;
-    return name;
+    return self.finishName(start, end);
 }
 
 const valueNameItem = nameParser("value name", parseValueName);
@@ -535,8 +547,7 @@ fn parseConstName(self: *Parser) ?[]const u8 {
             else => break,
         }
     }
-    self.pos = end;
-    return src[start..end];
+    return self.finishName(start, end);
 }
 
 fn compArgsDecl(self: *Parser) BodyError![]const []const u8 {
@@ -2395,6 +2406,21 @@ test "syntax errors have positions" {
     try expectFailureMsg("smacro m() { oops\n", "line 1, column 13: Unterminated macro body");
     try expectFailureMsg("fn f() {\n    x = 1 y = 2\n}\n", "line 2, column 11: Expected a newline between statements");
     try expectFailureMsg("fn f() { g(1, 2 }\n", "line 1, column 17: Expected ')'");
+}
+
+test "names must not contain a double underscore" {
+    const msg = "Names must not contain a double underscore";
+    try expectFailureMsg("a__b = 1\n", "line 1, column 2: " ++ msg);
+    try expectFailureMsg("x = my__var\n", "line 1, column 7: " ++ msg);
+    try expectFailureMsg("struct My__Type { }\n", "line 1, column 10: " ++ msg);
+    try expectFailureMsg("enum E { A__B }\n", "line 1, column 11: " ++ msg);
+    try expectFailureMsg("fn f(a: int) { x__y = 1 }\n", "line 1, column 17: " ++ msg);
+    try expectFailureMsg("__x = 1\n", "line 1, column 1: " ++ msg);
+    // single underscores are fine, also leading and trailing ones
+    const gpa = std.testing.allocator;
+    const ast = try parseOwned(gpa, "a_b = 1\n_c = 2\nd_ = 3\nstruct My_Type { e_f: int }\n");
+    defer freeAst(gpa, ast);
+    try std.testing.expectEqual(@as(usize, 4), ast.items.len);
 }
 
 test "keywords are not names" {

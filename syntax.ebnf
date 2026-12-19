@@ -39,10 +39,11 @@ keyword
     | "bool"
     | "null";
 
-rest = { lower | upper | digit | "_" };
-value_name = ((lower | "_"), rest) - keyword;
+alnum = lower | upper | digit;
+rest = { alnum | ("_", alnum) }, ["_"]; (* no double underscores, they separate the parts of generated C names *)
+value_name = ((lower, rest) | ("_", [alnum, rest])) - keyword;
 type_name = upper, rest;
-const_name = upper, { upper | digit | "_" };
+const_name = upper, { upper | digit | ("_", (upper | digit)) }, ["_"];
 
 hex = digit | "A" | "B" | "C" | "D" | "E" | "F"; (* no lowercase letters by design *)
 bin = "0" | "1";

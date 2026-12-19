@@ -16,7 +16,7 @@ type_decl_macro_section: Section,
 type_defn_macro_section: Section,
 fn_decl_macro_section: Section,
 fn_defn_macro_section: Section,
-alias_section: Section,
+aliases: std.array_hash_map.String(*const types.AliasStmt) = .empty,
 extern_section: Section,
 type_decl_section: Section,
 fn_decl_section: Section,
@@ -98,7 +98,7 @@ const VariableScope = struct {
         var members = std.ArrayList(types.VarDecl).empty;
         for (self.locals.keys(), self.locals.values()) |k, v| {
             try members.append(allocator, .{
-                .name = try std.fmt.allocPrint(allocator, "var$${s}", .{k}),
+                .name = try std.fmt.allocPrint(allocator, "var__{s}", .{k}),
                 .type = v,
             });
         }
@@ -107,7 +107,7 @@ const VariableScope = struct {
             const scope = try s.bake(allocator);
             if (scope.co_struct.len > 0) { // avoid empty struct due to not being ISO C
                 try scopes.append(allocator, .{
-                    .name = try std.fmt.allocPrint(allocator, "branch$${d}", .{i}),
+                    .name = try std.fmt.allocPrint(allocator, "branch__{d}", .{i}),
                     .type = scope,
                 });
             }
@@ -219,18 +219,18 @@ const ScopeInfo = struct {
 
     fn getCoVarName(self: *const @This(), allocator: std.mem.Allocator, var_name: []const u8) error{OutOfMemory}![]const u8 {
         var buffer = std.ArrayList(u8).empty;
-        try buffer.appendSlice(allocator, "(*co$$State)");
+        try buffer.appendSlice(allocator, "(*co__State)");
 
         var scope = self.var_scope;
         for (self.var_path.items[0 .. self.var_path.items.len - 1]) |*e| {
             if (scope.locals.contains(var_name)) {
                 break;
             }
-            try buffer.print(allocator, ".branch$${d}", .{e.scope_index});
+            try buffer.print(allocator, ".branch__{d}", .{e.scope_index});
             scope = &scope.scopes.items[e.scope_index];
         }
         if (scope.locals.contains(var_name)) {
-            try buffer.print(allocator, ".var$${s}", .{var_name});
+            try buffer.print(allocator, ".var__{s}", .{var_name});
             return buffer.items;
         } else {
             return var_name;
@@ -240,7 +240,7 @@ const ScopeInfo = struct {
     fn getJmpLblName(self: *const @This(), allocator: std.mem.Allocator, limit: usize) error{OutOfMemory}![]const u8 {
         var scope_path_builder = std.ArrayList(u8).empty;
         for (self.var_path.items[0..limit]) |*e| {
-            try scope_path_builder.print(allocator, "${d}", .{e.scope_index});
+            try scope_path_builder.print(allocator, "__{d}", .{e.scope_index});
         }
         return scope_path_builder.items;
     }
@@ -262,7 +262,6 @@ pub fn init(allocator: std.mem.Allocator, initial_indent: usize, indent_text: []
         .fn_decl_macro_section = try Section.init(synth, "Function Declaration Macros"),
         .fn_defn_macro_section = try Section.init(synth, "Function Definition Macros"),
         .extern_section = try Section.init(synth, "Externs"),
-        .alias_section = try Section.init(synth, "Aliases"),
         .type_decl_section = try Section.init(synth, "Type Declarations"),
         .fn_decl_section = try Section.init(synth, "Function Declarations"),
         .type_defn_section = try Section.init(synth, "Type Definitions"),
@@ -284,6 +283,7 @@ pub fn synthesize(self: *@This(), writer: *std.Io.Writer, ast: *const types.Abst
                     try self.exported_symbols.put(self.allocator, symbol, {});
                 }
             },
+            .alias_stmt => |*value| try self.aliases.put(self.allocator, value.name.name, value),
             else => {},
         }
     }
@@ -299,7 +299,6 @@ pub fn synthesize(self: *@This(), writer: *std.Io.Writer, ast: *const types.Abst
     try self.fn_defn_macro_section.synthesize(writer);
 
     try self.extern_section.synthesize(writer);
-    try self.alias_section.synthesize(writer);
     try self.type_decl_section.synthesize(writer);
     try self.fn_decl_section.synthesize(writer);
     try self.type_defn_section.synthesize(writer);
@@ -313,15 +312,7 @@ pub fn synthesize(self: *@This(), writer: *std.Io.Writer, ast: *const types.Abst
 fn synthesizeTopItem(self: *@This(), item: *const types.TopItem, indent: usize) error{OutOfMemory}!void {
     switch (item.*) {
         .type_defn => |*value| try self.synthesizeTypeDefn(value, indent),
-        .alias_stmt => |*value| {
-            const comp_args = try std.mem.join(self.allocator, ", ", value.name.comp_args);
-            try self.alias_section.append("#define {s}$$Decl({s}) ", .{ value.name.name, comp_args }, 1);
-            try self.synthesizeType(&value.type, 0, &self.alias_section);
-            try self.alias_section.append("{s}", .{self.newline_text}, 0);
-            try self.alias_section.append("#define {s}$$Defn({s}) ", .{ value.name.name, comp_args }, 1);
-            try self.synthesizeType(&value.type, 0, &self.alias_section);
-            try self.alias_section.append("{s}", .{self.newline_text}, 0);
-        },
+        .alias_stmt => {}, // expanded at every use, see expandAlias
         .export_stmt => {},
         .fn_decl => |*value| {
             try self.extern_section.append("extern ", .{}, indent);
@@ -330,7 +321,7 @@ fn synthesizeTopItem(self: *@This(), item: *const types.TopItem, indent: usize) 
 
             try self.extern_section.append("typedef ", .{}, indent);
             try self.synthesizeType(value.sig.ret_type orelse &.void, 0, &self.extern_section);
-            try self.extern_section.append(" RetType$${s};{s}", .{ value.name, self.newline_text }, 0);
+            try self.extern_section.append(" RetType__{s};{s}", .{ value.name, self.newline_text }, 0);
         },
         .fn_defn => |*value| try self.synthesizeFnDefn(value, false),
         .import_stmt => |*value| {
@@ -342,7 +333,7 @@ fn synthesizeTopItem(self: *@This(), item: *const types.TopItem, indent: usize) 
             switch (value.kind) {
                 .smacro => {},
                 .cmacro => {
-                    try self.c_macro_section.append("#define {s}$$CMacro({s}) {s}{s}", .{
+                    try self.c_macro_section.append("#define {s}__CMacro({s}) {s}{s}", .{
                         value.name,
                         try std.mem.join(self.allocator, ", ", value.args),
                         value.body,
@@ -353,13 +344,13 @@ fn synthesizeTopItem(self: *@This(), item: *const types.TopItem, indent: usize) 
         },
         .var_decl => |*value| {
             const section = if (value.is_extern) &self.extern_section else &self.global_var_section;
-            const is_static = !self.exported_symbols.contains(value.var_decl.name);
+            const is_static = !value.is_extern and !self.exported_symbols.contains(value.var_decl.name);
             try section.append("", .{}, indent);
             if (is_static) {
                 try section.append("static ", .{}, 0);
             }
             if (value.is_extern) {
-                try section.append("extern ", .{}, indent);
+                try section.append("extern ", .{}, 0);
             }
             try self.synthesizeType(&value.var_decl.type, 0, section);
             try section.append(" {s};{s}", .{ value.var_decl.name, self.newline_text }, 0);
@@ -399,7 +390,7 @@ fn synthesizeTypeDefn(self: *@This(), defn: *const types.TypeDefn, indent: usize
             }
             try self.type_defn_section.append(" {{{s}", .{self.newline_text}, indent);
             for (value.members, 0..) |*member, i| {
-                try self.type_defn_section.append("{s}", .{member.name}, indent + 1);
+                try self.type_defn_section.append("{s}__{s}", .{ value.tag, member.name }, indent + 1);
                 if (member.value) |*member_value| {
                     try self.type_defn_section.append(" = ", .{}, 0);
                     try self.synthesizeExpr(member_value, null, &self.type_defn_section);
@@ -420,7 +411,7 @@ fn createParameterizedName(self: *@This(), base_name: []const u8, comp_args: []c
         []const u8,
         &.{ &.{base_name}, comp_args },
     );
-    return try std.mem.join(self.allocator, "$##", prepended);
+    return try std.mem.join(self.allocator, "##__##", prepended);
 }
 
 fn synthesizeStructOrUnionDefn(self: *@This(), comptime kind: []const u8, defn: anytype, indent: usize) error{OutOfMemory}!void {
@@ -433,14 +424,14 @@ fn synthesizeStructOrUnionDefn(self: *@This(), comptime kind: []const u8, defn: 
     const param_name = try self.createParameterizedName(defn.tag.name, defn.tag.comp_args);
 
     if (is_macro) {
-        try decl_section.append("#define {s}$$Decl({s}) ", .{ defn.tag.name, comp_args }, 1);
+        try decl_section.append("#define {s}__decl({s}) ", .{ defn.tag.name, comp_args }, 1);
     } else {
         try decl_section.append("", .{}, indent);
     }
     try decl_section.append("typedef " ++ kind ++ " {s} {s};{s}", .{ param_name, param_name, self.newline_text }, 0);
 
     if (is_macro) {
-        try defn_section.append("#define {s}$$Defn({s}) ", .{ defn.tag.name, comp_args }, 1);
+        try defn_section.append("#define {s}__defn({s}) ", .{ defn.tag.name, comp_args }, 1);
     } else {
         try defn_section.append("", .{}, indent);
     }
@@ -491,6 +482,62 @@ fn is_macro_section(self: *@This(), section: *const Section) bool {
     return false;
 }
 
+/// The type an alias stands for when used with the given arguments.
+fn expandAlias(self: *@This(), alias: *const types.AliasStmt, args: []const types.Type) error{OutOfMemory}!*const types.Type {
+    const expanded = try self.allocator.create(types.Type);
+    expanded.* = try self.substituteType(&alias.type, alias.name.comp_args, args);
+    return expanded;
+}
+
+/// Replaces every use of the alias parameters `params` in `@"type"` by the matching `args`.
+fn substituteType(self: *@This(), @"type": *const types.Type, params: []const []const u8, args: []const types.Type) error{OutOfMemory}!types.Type {
+    switch (@"type".*) {
+        .named => |ref| {
+            if (ref.comp_args.len == 0) {
+                for (params, 0..) |param, i| {
+                    if (i < args.len and std.mem.eql(u8, param, ref.name)) return args[i];
+                }
+            }
+            return .{ .named = .{ .name = ref.name, .comp_args = try self.substituteTypes(ref.comp_args, params, args) } };
+        },
+        .pointer => |ptr| switch (ptr) {
+            .type => |inner| return .{ .pointer = .{ .type = try self.substituteTypeBoxed(inner, params, args) } },
+            .@"fn" => |context| return .{ .pointer = .{ .@"fn" = .{
+                .fn_name = context.fn_name,
+                .comp_args = try self.substituteTypes(context.comp_args, params, args),
+            } } },
+        },
+        .array => |array| return .{ .array = .{
+            .len = array.len,
+            .type = try self.substituteTypeBoxed(array.type, params, args),
+        } },
+        .@"fn" => |sig| {
+            const sig_args = try self.allocator.alloc(types.VarDecl, sig.args.len);
+            for (sig.args, sig_args) |arg, *out| {
+                out.* = .{ .name = arg.name, .type = try self.substituteType(&arg.type, params, args) };
+            }
+            return .{ .@"fn" = .{
+                .args = sig_args,
+                .variadic = sig.variadic,
+                .ret_type = if (sig.ret_type) |ret| try self.substituteTypeBoxed(ret, params, args) else null,
+            } };
+        },
+        else => return @"type".*,
+    }
+}
+
+fn substituteTypeBoxed(self: *@This(), @"type": *const types.Type, params: []const []const u8, args: []const types.Type) error{OutOfMemory}!*types.Type {
+    const boxed = try self.allocator.create(types.Type);
+    boxed.* = try self.substituteType(@"type", params, args);
+    return boxed;
+}
+
+fn substituteTypes(self: *@This(), list: []const types.Type, params: []const []const u8, args: []const types.Type) error{OutOfMemory}![]types.Type {
+    const result = try self.allocator.alloc(types.Type, list.len);
+    for (list, result) |*item, *out| out.* = try self.substituteType(item, params, args);
+    return result;
+}
+
 fn handleNamed(self: *@This(), ref: anytype, section: *Section) error{OutOfMemory}!void {
     const snapshot = section.beginSnapshot();
     try section.append("{s}", .{ref.name}, 0);
@@ -498,9 +545,11 @@ fn handleNamed(self: *@This(), ref: anytype, section: *Section) error{OutOfMemor
         // very hacky check to see if we're in a macro definition
         const is_macro = self.is_macro_section(section);
         for (ref.comp_args) |*t| {
-            try section.append("$", .{}, 0);
+            // inside a macro, every `__` must be its own token next to the pasted parameters
             if (is_macro) {
-                try section.append("##", .{}, 0);
+                try section.append("##__##", .{}, 0);
+            } else {
+                try section.append("__", .{}, 0);
             }
             try self.synthesizeType(t, 0, section);
         }
@@ -508,8 +557,8 @@ fn handleNamed(self: *@This(), ref: anytype, section: *Section) error{OutOfMemor
         if (!is_macro and !self.named_type_history.contains(type_name)) {
             const decl_section = if (@TypeOf(ref.*) == types.TypeRef) &self.type_decl_section else &self.fn_decl_section;
             const defn_section = if (@TypeOf(ref.*) == types.TypeRef) &self.type_defn_section else &self.fn_defn_section_0;
-            try decl_section.append("{s}$$Decl(", .{ref.name}, 1);
-            try defn_section.append("{s}$$Defn(", .{ref.name}, 1);
+            try decl_section.append("{s}__decl(", .{ref.name}, 1);
+            try defn_section.append("{s}__defn(", .{ref.name}, 1);
             for (ref.comp_args, 0..) |*t, i| {
                 if (i > 0) {
                     try decl_section.append(", ", .{}, 0);
@@ -532,12 +581,18 @@ fn synthesizeType(self: *@This(), @"type": *const types.Type, indent: usize, sec
         .double => try section.append("double", .{}, 0),
         .void => try section.append("void", .{}, 0),
         .bool => try section.append("bool", .{}, 0),
-        .named => |*type_ref| try self.handleNamed(type_ref, section),
+        .named => |*type_ref| {
+            if (self.aliases.get(type_ref.name)) |alias| {
+                try self.synthesizeType(try self.expandAlias(alias, type_ref.comp_args), indent, section);
+            } else {
+                try self.handleNamed(type_ref, section);
+            }
+        },
         .pointer => |*ptr_type| {
             switch (ptr_type.*) {
                 .@"fn" => |*@"fn"| {
                     try self.synthesizeType(&.{ .named = .{
-                        .name = try std.fmt.allocPrint(self.allocator, "State$${s}", .{@"fn".fn_name}),
+                        .name = try std.fmt.allocPrint(self.allocator, "State__{s}", .{@"fn".fn_name}),
                         .comp_args = @"fn".comp_args,
                     } }, indent, section);
                 },
@@ -681,6 +736,7 @@ fn synthesizeExpr(self: *@This(), expr: *const types.Expr, scopes: ?ScopeInfo, s
                                 }
                                 try self.synthesizeExpr(v, scopes, section);
                             }
+                            try section.append("}}", .{}, 0);
                         },
                         .@"struct" => |*struct_lit| {
                             try section.append("(", .{}, 0);
@@ -707,7 +763,7 @@ fn synthesizeExpr(self: *@This(), expr: *const types.Expr, scopes: ?ScopeInfo, s
                             try section.append(" }}", .{}, 0);
                         },
                         .@"enum" => |enum_lit| {
-                            try section.append("{s}${s}", .{ enum_lit.namespace, enum_lit.value }, 0);
+                            try section.append("{s}__{s}", .{ enum_lit.namespace, enum_lit.value }, 0);
                         },
                         .string => |str_lit| {
                             try section.append("\"{s}\"", .{str_lit.value}, 0);
@@ -738,7 +794,7 @@ fn synthesizeExpr(self: *@This(), expr: *const types.Expr, scopes: ?ScopeInfo, s
                     try section.append(")", .{}, 0);
                 },
                 .lambda => |*lambda| {
-                    const fn_name = try std.fmt.allocPrint(self.allocator, "Lambda${d}", .{self.lambda_ctr});
+                    const fn_name = try std.fmt.allocPrint(self.allocator, "Lambda__{d}", .{self.lambda_ctr});
                     self.lambda_ctr += 1;
                     try section.append("{s}", .{fn_name}, 0);
                     try self.synthesizeFnDefn(
@@ -850,7 +906,7 @@ fn synthesizeFnDefn(self: *@This(), fn_defn: *const types.FnDefn, is_lambda: boo
         try prepended.appendSlice(self.allocator, state_type.co_struct);
         // util.dump(state_type);
 
-        const raw_state_name = try std.fmt.allocPrint(self.allocator, "State$${s}", .{fn_defn.name});
+        const raw_state_name = try std.fmt.allocPrint(self.allocator, "State__{s}", .{fn_defn.name});
         const gen_state_name = try self.createParameterizedName(
             raw_state_name,
             fn_defn.comp_args,
@@ -864,9 +920,9 @@ fn synthesizeFnDefn(self: *@This(), fn_defn: *const types.FnDefn, is_lambda: boo
         } }, 1);
 
         if (!self.uses_coroutines) {
-            try self.util_macro_section.append("#define co$$Begin switch((*co$$State).line) {{ case 0:;{s}", .{self.newline_text}, 1);
-            try self.util_macro_section.append("#define co$$Finish }}{s}", .{self.newline_text}, 1);
-            try self.util_macro_section.append("#define co$$Return(i, v) do {{ (*co$$State).line = i; return v; case i:; }} while (0){s}", .{self.newline_text}, 1);
+            try self.util_macro_section.append("#define co__Begin switch((*co__State).line) {{ case 0:;{s}", .{self.newline_text}, 1);
+            try self.util_macro_section.append("#define co__Finish }}{s}", .{self.newline_text}, 1);
+            try self.util_macro_section.append("#define co__Return(i, v) do {{ (*co__State).line = i; return v; case i:; }} while (0){s}", .{self.newline_text}, 1);
             self.uses_coroutines = true;
         }
 
@@ -878,7 +934,7 @@ fn synthesizeFnDefn(self: *@This(), fn_defn: *const types.FnDefn, is_lambda: boo
             },
         };
         try extended_args.append(self.allocator, .{
-            .name = "co$$State",
+            .name = "co__State",
             .type = .{
                 .pointer = .{
                     .type = &inner,
@@ -890,7 +946,7 @@ fn synthesizeFnDefn(self: *@This(), fn_defn: *const types.FnDefn, is_lambda: boo
     }
 
     if (is_macro) {
-        try decl_section.append("#define {s}$$Decl({s}) ", .{ fn_defn.name, comp_args }, 1);
+        try decl_section.append("#define {s}__decl({s}) ", .{ fn_defn.name, comp_args }, 1);
     } else {
         try decl_section.append("", .{}, 1);
     }
@@ -906,10 +962,10 @@ fn synthesizeFnDefn(self: *@This(), fn_defn: *const types.FnDefn, is_lambda: boo
 
     try decl_section.append("typedef ", .{}, 1);
     try self.synthesizeType(fn_defn.sig.ret_type orelse &.void, 0, decl_section);
-    try decl_section.append(" RetType$${s};{s}", .{ param_name, self.newline_text }, 0);
+    try decl_section.append(" RetType__{s};{s}", .{ param_name, self.newline_text }, 0);
 
     if (is_macro) {
-        try defn_section.append("#define {s}$$Defn({s}) ", .{ fn_defn.name, comp_args }, 1);
+        try defn_section.append("#define {s}__defn({s}) ", .{ fn_defn.name, comp_args }, 1);
     } else {
         try defn_section.append("", .{}, 1);
     }
@@ -919,7 +975,7 @@ fn synthesizeFnDefn(self: *@This(), fn_defn: *const types.FnDefn, is_lambda: boo
     try self.synthesizeFnSig(&sig, param_name, defn_section);
     try defn_section.append(" {{", .{}, 0);
     if (is_coroutine) {
-        try defn_section.append(" co$$Begin", .{}, 0);
+        try defn_section.append(" co__Begin", .{}, 0);
     }
     if (is_macro) {
         try defn_section.append("\\", .{}, 0);
@@ -949,14 +1005,14 @@ fn synthesizeFnDefn(self: *@This(), fn_defn: *const types.FnDefn, is_lambda: boo
 
     try defn_section.append("", .{}, 1);
     if (is_coroutine) {
-        try defn_section.append("co$$Finish ", .{}, 0);
+        try defn_section.append("co__Finish ", .{}, 0);
     }
     try defn_section.append("}}{s}", .{self.newline_text}, 0);
 }
 
 fn synthesizeLbl(self: *@This(), comptime lbl: []const u8, is_if: bool, scopes: ScopeInfo, indent: usize, section: *Section) error{OutOfMemory}!void {
     const scopePath = try scopes.getJmpLblName(self.allocator, scopes.var_path.items.len - 1);
-    try section.append("$" ++ lbl ++ "{s}:;", .{scopePath}, indent);
+    try section.append(lbl ++ "__scope{s}:;", .{scopePath}, indent);
     if (!is_if) {
         if (scopes.is_macro) {
             try section.append("\\", .{}, 0);
@@ -986,7 +1042,12 @@ fn synthesizeStmt(self: *@This(), stmt: *const types.Stmt, scopes: ScopeInfo, in
                     switch (primary.*) {
                         .value_ref => |*value_ref| {
                             if (!scopes.hasSeenVar(value_ref.name)) {
-                                try section.append("auto ", .{}, 0);
+                                if (try self.arrayLiteralType(&assign_stmt.value, scopes)) |array_type| {
+                                    try self.synthesizeType(array_type, 0, section);
+                                    try section.append(" ", .{}, 0);
+                                } else {
+                                    try section.append("auto ", .{}, 0);
+                                }
                                 scopes.addVar();
                             }
                         },
@@ -1009,8 +1070,8 @@ fn synthesizeStmt(self: *@This(), stmt: *const types.Stmt, scopes: ScopeInfo, in
             const new_scopes = try scopes.pushScope(self.allocator, false);
             try self.synthesizeLbl("continue", false, new_scopes, indent + 1, section);
             try self.synthesizeScope(&block_stmt.scope, new_scopes, indent + 1, section);
+            try self.synthesizeLbl("break", false, new_scopes, indent + 1, section);
             scopes.popScope();
-            try self.synthesizeLbl("break", false, scopes, indent + 1, section);
             try section.append("}}{s}", .{self.newline_text}, indent);
         },
         .break_stmt => |*break_stmt| {
@@ -1153,7 +1214,7 @@ fn synthesizeStmt(self: *@This(), stmt: *const types.Stmt, scopes: ScopeInfo, in
             }
         },
         .yield_stmt => |*yield_stmt| {
-            try section.append("co$$Return({d},", .{scopes.yield_ctr.*}, 0);
+            try section.append("co__Return({d},", .{scopes.yield_ctr.*}, 0);
             scopes.yield_ctr.* += 1;
             if (yield_stmt.value) |*v| {
                 try section.append(" (", .{}, 0);
@@ -1356,7 +1417,7 @@ fn getExprType(self: *@This(), expr: *const types.Expr, var_scope: ?*const Varia
         .fn_call => |*fn_call| {
             return switch (try self.getExprType(fn_call.callee, var_scope)) {
                 .named => |*value_ref| .{ .named = .{
-                    .name = try std.fmt.allocPrint(self.allocator, "RetType$${s}", .{value_ref.name}),
+                    .name = try std.fmt.allocPrint(self.allocator, "RetType__{s}", .{value_ref.name}),
                     .comp_args = value_ref.comp_args,
                 } }, // callee is a named function, use recorded return type
                 .@"fn" => |*fn_sig| (fn_sig.ret_type orelse &types.Type{ .void = {} }).*, // callee is a lambda function, deduce from signature
@@ -1374,7 +1435,7 @@ fn getExprType(self: *@This(), expr: *const types.Expr, var_scope: ?*const Varia
             },
             .literal => |*lit| switch (lit.*) {
                 .@"enum" => |*enum_lit| types.Type{ .named = .{
-                    .name = try std.fmt.allocPrint(self.allocator, "{s}${s}", .{ enum_lit.namespace, enum_lit.value }),
+                    .name = try std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ enum_lit.namespace, enum_lit.value }),
                     .comp_args = &.{},
                 } },
                 .@"struct" => |*struct_lit| types.Type{ .named = .{ .name = struct_lit.tag.name, .comp_args = struct_lit.tag.comp_args } },
@@ -1484,9 +1545,36 @@ fn getIntType(rank: usize, is_signed: bool) types.IntType {
     };
 }
 
+/// The array type of a variable that is defined by an array literal, if it is known.
+/// (C23 `auto` cannot deduce a type from a brace list, so the type must be spelled out.)
+fn arrayLiteralType(self: *@This(), value: *const types.Expr, scopes: ?ScopeInfo) error{OutOfMemory}!?*const types.Type {
+    switch (value.*) {
+        .primary => |*primary| switch (primary.*) {
+            .literal => |*literal| switch (literal.*) {
+                .array => {},
+                else => return null,
+            },
+            else => return null,
+        },
+        else => return null,
+    }
+    const array_type = try self.allocator.create(types.Type);
+    array_type.* = try self.getExprType(value, if (scopes) |s| s.var_scope else null);
+    switch (array_type.*) {
+        .array => |*array| if (array.type.* != .void) return array_type,
+        else => {},
+    }
+    return null;
+}
+
 fn synthesizeVarDefn(self: *@This(), var_defn: *const types.VarDefn, scopes: ?ScopeInfo, section: *Section) error{OutOfMemory}!void {
     if (scopes == null or !scopes.?.hasSeenVar(var_defn.name)) {
-        try section.append("auto ", .{}, 0);
+        if (try self.arrayLiteralType(&var_defn.value, scopes)) |array_type| {
+            try self.synthesizeType(array_type, 0, section);
+            try section.append(" ", .{}, 0);
+        } else {
+            try section.append("auto ", .{}, 0);
+        }
         if (scopes) |s| {
             s.addVar();
         }
@@ -1502,7 +1590,7 @@ fn synthesizeVarDefn(self: *@This(), var_defn: *const types.VarDefn, scopes: ?Sc
 }
 
 fn synthesizeJump(self: *@This(), comptime kind: []const u8, index_expr: *const ?types.Expr, scopes: ScopeInfo, indent: usize, section: *Section) error{OutOfMemory}!bool {
-    const goto_fmt = "goto $" ++ kind ++ "{s}";
+    const goto_fmt = "goto " ++ kind ++ "__scope{s}";
     const num_scopes = scopes.var_path.items.len;
     if (index_expr.*) |*index| {
         try section.append("switch (", .{}, 0);

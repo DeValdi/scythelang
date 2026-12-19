@@ -32,7 +32,7 @@ parentheses is safe), `P-Order` (declarations hoisted, so no forward declaration
 | `𝒱` | scope tree of one function: each node holds an ordered map `Name ↦ type` and an ordered list of child nodes (built by `collect`, §7.1) |
 | `π = [i₁,…,i_k]` | path of the current scope in `𝒱` (sibling indices); `[]` is the function scope; `π↾m` is its first `m` elements |
 | `seen(Γ)` | names already introduced along the current scope chain; `Γ[x]` adds `x` |
-| `L_c(π)`, `L_b(π)` | the C labels `$continue$i₁$i₂…` and `$break$i₁$i₂…` (`$continue` / `$break` for `[]`) |
+| `L_c(π)`, `L_b(π)` | the C labels `continue__scope__i₁__i₂…` and `break__scope__i₁__i₂…` (`continue__scope` / `break__scope` for `[]`) |
 | `Γ ⊢ s ⇝ c ⊣ Γ′` | statement `s` translates to the C text `c`, extending `Γ` to `Γ′` |
 | `κ(x)` | variable renaming used inside coroutines (§7.2); the identity otherwise |
 
@@ -43,20 +43,21 @@ they are written `⇒ Section: text` (the sections are listed in §8).
 
 ## 1. Names (`N-`)
 
-Scythe identifiers cannot contain `$`, so the translator uses `$` for every generated name
-(no clashes with user names).
+Scythe identifiers cannot contain a double underscore (grammar rule `rest`), and `$` is not
+used at all (it is not ISO C). Every generated name uses `__` as separator, so generated
+names never clash with user names and are valid ISO C identifiers.
 
 | Scythe | C | Rule |
 |---|---|---|
-| `f<τ₁,…,τₙ>` (function or type use) | `f$⟦τ₁⟧…$⟦τₙ⟧` (`f$##⟦τ₁⟧…` inside a generic macro body) | N-Inst |
-| declaration of generic `f` / `T` | macros `f$$Decl(A,…)`, `f$$Defn(A,…)` | N-Macro |
-| return type of function `f` | `typedef R RetType$$f;` | N-Ret |
-| coroutine state of `f` | `State$$f` (type) , parameter `co$$State` | N-State |
-| hoisted local `x` | `var$$x` ; child scope `i` | `branch$$i` ; resume point | `line` | N-Hoist |
-| lambda number `n` | `Lambda$n` | N-Lambda |
-| enum literal `E::C` | `E$C` | N-Enum |
-| `cmacro m(..)` | `m$$CMacro(..)` | N-CMacro |
-| scope labels | `$continue$i₁$i₂…`, `$break$i₁$i₂…` | N-Label |
+| `f<τ₁,…,τₙ>` (function or type use) | `f__⟦τ₁⟧…__⟦τₙ⟧` (`f##__##A##__##B` inside a generic macro body) | N-Inst |
+| declaration of generic `f` / `T` | macros `f__decl(A,…)`, `f__defn(A,…)` | N-Macro |
+| return type of function `f` | `typedef R RetType__f;` | N-Ret |
+| coroutine state of `f` | `State__f` (type) , parameter `co__State` | N-State |
+| hoisted local `x` | `var__x` ; child scope `i` | `branch__i` ; resume point | `line` | N-Hoist |
+| lambda number `n` | `Lambda__n` | N-Lambda |
+| enum literal `E::C`, enum constant `C` of `enum E` | `E__C` | N-Enum |
+| `cmacro m(..)` | `m__CMacro(..)` | N-CMacro |
+| scope labels | `continue__scope__i₁__i₂…`, `break__scope__i₁__i₂…` | N-Label |
 
 ---
 
@@ -69,20 +70,20 @@ Scythe identifiers cannot contain `$`, so the translator uses `$` for every gene
 
 ⟦T⟧ᵀ = T                                                              (T-Named)
 
-⟦T<τ⃗>⟧ᵀ = T$⟦τ₁⟧ᵀ…$⟦τₙ⟧ᵀ
-     ⇒ TypeDecl: T$$Decl(⟦τ⃗⟧ᵀ)   ⇒ TypeDefn: T$$Defn(⟦τ⃗⟧ᵀ)   (once per mangled name, `inst`)   (T-Inst)
+⟦T<τ⃗>⟧ᵀ = T__⟦τ₁⟧ᵀ…__⟦τₙ⟧ᵀ
+     ⇒ TypeDecl: T__decl(⟦τ⃗⟧ᵀ)   ⇒ TypeDefn: T__defn(⟦τ⃗⟧ᵀ)   (once per mangled name, `inst`)   (T-Inst)
 
 ⟦*τ⟧ᵀ = typeof(⟦τ⟧ᵀ *)                                                 (T-Ptr)
 
 ⟦[e]τ⟧ᵀ = typeof(⟦τ⟧ᵀ[⟦e⟧ᴱ])                                           (T-Array)
 
-⟦*f<τ⃗>⟧ᵀ = State$$f$⟦τ⃗⟧ᵀ        -- NOT a C pointer: the state object itself (T-CoState)
+⟦*f<τ⃗>⟧ᵀ = State__f__⟦τ⃗⟧ᵀ        -- NOT a C pointer: the state object itself (T-CoState)
 
 ⟦fn(a₁:τ₁,…) ρ⟧ᵀ = ⟦ρ⟧ᵀ "(" ⟦τ₁⟧ᵀ a₁ "," … ")"     (ρ defaults to void)  (T-Fn)
 ```
 
 `T-CoState` is the one non-obvious rule: a variable `s: *gen` becomes a *value* of struct
-type `State$$gen`; the pointer appears only at the call (`gen(&s, …)`).
+type `State__gen`; the pointer appears only at the call (`gen(&s, …)`).
 
 ---
 
@@ -101,12 +102,14 @@ Literals
 ⟦true⟧ᴱ=true   ⟦null⟧ᴱ=nullptr   ⟦"s"⟧ᴱ="s"   ⟦'c'⟧ᴱ='c'   (raw text kept)     (E-Atom)
 ⟦T{m₁=e₁,…}⟧ᴱ   = (⟦T⟧ᵀ){ .m₁ = ⟦e₁⟧ᴱ, … }                                      (E-Struct)
 ⟦T.m{e}⟧ᴱ       = (⟦T⟧ᵀ){ .m = ⟦e⟧ᴱ }                                           (E-Union)
-⟦E::C⟧ᴱ         = E$C                                                             (E-Enum)
+⟦E::C⟧ᴱ         = E__C                                                             (E-Enum)
 ⟦{e₁,…,eₙ}⟧ᴱ    = {⟦e₁⟧ᴱ, …, ⟦eₙ⟧ᴱ}                                              (E-Array)
+   a *declaration* by an array literal spells the type out, because C23 `auto` cannot deduce
+   from a brace list:   x = {e₁,…,eₙ}  ⇝  typeof(⟦ty(e₁)⟧ᵀ[n]) x = {…}   (`auto` if ty(e₁) is unknown)
 
 Names and structure
-⟦x⟧ᴱ = κ(x)                          ⟦f<τ⃗>⟧ᴱ = f$⟦τ⃗⟧ᵀ ⇒ FnDecl: f$$Decl(⟦τ⃗⟧ᵀ)
-                                                  ⇒ FnDefn0: f$$Defn(⟦τ⃗⟧ᵀ)   (once) (E-Ref)
+⟦x⟧ᴱ = κ(x)                          ⟦f<τ⃗>⟧ᴱ = f__⟦τ⃗⟧ᵀ ⇒ FnDecl: f__decl(⟦τ⃗⟧ᵀ)
+                                                  ⇒ FnDefn0: f__defn(⟦τ⃗⟧ᵀ)   (once) (E-Ref)
 ⟦(e)⟧ᴱ = "(" ⟦e⟧ᴱ ")"
 ⟦op e⟧ᴱ = op' ⟦e⟧ᴱ                   op' = "!" for `not`, otherwise op                 (E-Un)
 ⟦a op b⟧ᴱ = ⟦a⟧ᴱ " " op' " " ⟦b⟧ᴱ     op' = "&&" for `and`, "||" for `or`, else op   (E-Bin)
@@ -124,9 +127,9 @@ parser built* (`a & b == c` means `a & (b == c)` in both languages, on purpose).
 
 **E-Lambda — lambda lifting without capture.**
 ```
-⟦fn(sig){body}⟧ᴱ = Lambda$n           (n = Σ.λ, then Σ.λ += 1)
-   ⇒ FnDecl:  static ⟦ret⟧ᵀ Lambda$n(⟦sig⟧); typedef ⟦ret⟧ᵀ RetType$$Lambda$n;
-   ⇒ Lambdas: static ⟦ret⟧ᵀ Lambda$n(⟦sig⟧) { …translation of body as a fresh function… }
+⟦fn(sig){body}⟧ᴱ = Lambda__n           (n = Σ.λ, then Σ.λ += 1)
+   ⇒ FnDecl:  static ⟦ret⟧ᵀ Lambda__n(⟦sig⟧); typedef ⟦ret⟧ᵀ RetType__Lambda__n;
+   ⇒ Lambdas: static ⟦ret⟧ᵀ Lambda__n(⟦sig⟧) { …translation of body as a fresh function… }
 ```
 The body is translated as an independent function, so free variables of the enclosing
 function are *not* captured (they become undeclared C identifiers). A lambda value is a C
@@ -145,13 +148,13 @@ in exactly two places, and **everywhere else the translation relies on C23 `auto
 ```
 ty(int lit)=its int type   ty(float lit)=float/double   ty(true|false)=bool
 ty('c')=char   ty("s")=const char *   ty(null)=nullptr_t   ty({e₀,…})=[n]ty(e₀)
-ty(T{…})=ty(T.m{…})=T     ty(E::C)=E$C
+ty(T{…})=ty(T.m{…})=T     ty(E::C)=E__C
 ty(x) = type recorded for x in 𝒱 (else void = unknown)
 ty(a ⊕ b) = double if either is double; else float if either is float;
             both ints ⇒ match(ty a, ty b); both bool ⇒ bool; else void
 ty(e as τ)=τ   ty(&e)=*ty(e)   ty(*e)=pointee of ty(e)   ty(~e|+e|-e)=promote(ty e)
 ty(e[i]) = element type of ty(e)    ty(e.m) = type of member m of ty(e), via Σ.mem
-ty(f(…)) = RetType$$f (named callee) | declared return type (lambda)
+ty(f(…)) = RetType__f (named callee) | declared return type (lambda)
 ```
 `match` (a simplified "usual arithmetic conversion"): same signedness ⇒ the type of
 larger rank (`char<short<int<long<long long`); mixed ⇒ the unsigned operand if its rank ≥
@@ -166,13 +169,13 @@ All declarations are hoisted into sections (§8), so Scythe needs no forward dec
 
 ```
 ⟦import a.b⟧ᴰ       ⇒ Imports: #include "a.h" ; #include "b.h"     (one per path element) (D-Import)
-⟦cmacro m(a⃗) {b}⟧ᴰ  ⇒ CMacros:  #define m$$CMacro(a⃗) b
+⟦cmacro m(a⃗) {b}⟧ᴰ  ⇒ CMacros:  #define m__CMacro(a⃗) b
 ⟦smacro …⟧ᴰ         = ε        (expanded before translation, nothing emitted)           (D-Macro)
 ⟦export x, …⟧ᴰ      ⇒ Exports: // x      and  Σ.exp ∪= {x, …}                           (D-Export)
 ```
 
 **Static rule (`D-Static`).** A function, or a global declaration `x: τ`, gets `static`
-unless its name is in `Σ.exp`. (A generic function is never exported, hence always static.
+unless its name is in `Σ.exp`. Externs (functions and variables) are never `static`. (A generic function is never exported, hence always static.
 `D-GlobalDefn` below never emits `static`.)
 
 ```
@@ -182,13 +185,15 @@ unless its name is in `Σ.exp`. (A generic function is never exported, hence alw
 ⟦union T {…}⟧ᴰ  = same with `union`                                               (D-Union)
 
 ⟦enum E {C₁ = e₁, C₂, …}⟧ᴰ                                                       (D-Enum)
-   ⇒ TypeDefn: typedef enum [: U] { C₁ = ⟦e₁⟧ᴱ, C₂, … } E;
+   ⇒ TypeDefn: typedef enum [: U] { E__C₁ = ⟦e₁⟧ᴱ, E__C₂, … } E;      (constants are namespaced)
    U = fold(match, [ty(eᵢ) | eᵢ has an int type]) ; no ": U" if no member has a value
 
-⟦alias A<p⃗> = τ⟧ᴰ                                                                (D-Alias)
-   ⇒ Aliases: #define A$$Decl(p⃗) ⟦τ⟧ᵀ      #define A$$Defn(p⃗) ⟦τ⟧ᵀ
+⟦alias A<p⃗> = τ⟧ᴰ = ε           (nothing is emitted)                               (D-Alias)
+   every use `A<σ⃗>` of the alias is replaced by τ[p⃗ := σ⃗] (substitution on the type tree)
+   before ⟦·⟧ᵀ is applied:   ⟦A<σ⃗>⟧ᵀ = ⟦τ[p⃗ := σ⃗]⟧ᵀ
+   (so a generic alias of a generic type instantiates that type, `T-Inst`)
 
-⟦extern fn f(sig)⟧ᴰ ⇒ Externs: extern ⟦ret⟧ᵀ f(⟦sig⟧);  typedef ⟦ret⟧ᵀ RetType$$f;    (D-ExternFn)
+⟦extern fn f(sig)⟧ᴰ ⇒ Externs: extern ⟦ret⟧ᵀ f(⟦sig⟧);  typedef ⟦ret⟧ᵀ RetType__f;    (D-ExternFn)
 ⟦x: τ⟧ᴰ  (global)   ⇒ GlobalVars: [static] ⟦τ⟧ᵀ x;                                   (D-GlobalDecl)
 ⟦extern x: τ⟧ᴰ      ⇒ Externs:     extern ⟦τ⟧ᵀ x;
 ⟦x = e⟧ᴰ (global)   ⇒ GlobalVars: auto x = ⟦e⟧ᴱ;                                      (D-GlobalDefn)
@@ -200,22 +205,23 @@ instantiation (`T-Inst`, `E-Ref`) expands them once:
 
 ```
 ⟦struct T<A,B> {…}⟧ᴰ
-   ⇒ TypeDeclMacros: #define T$$Decl(A,B) typedef struct T$##A$##B T$##A$##B;
-   ⇒ TypeDefnMacros: #define T$$Defn(A,B) typedef struct T$##A$##B { … } T$##A$##B;   (lines joined by \)
-use T<int,double>  ⇒ TypeDecl: T$$Decl(int,double)   ⇒ TypeDefn: T$$Defn(int,double)
+   ⇒ TypeDeclMacros: #define T__decl(A,B) typedef struct T##__##A##__##B T##__##A##__##B;
+   ⇒ TypeDefnMacros: #define T__defn(A,B) typedef struct T##__##A##__##B { … } T##__##A##__##B;   (lines joined by \)
+use T<int,double>  ⇒ TypeDecl: T__decl(int,double)   ⇒ TypeDefn: T__defn(int,double)
 ```
-Functions are analogous (`f$$Decl`, `f$$Defn`; the expansion lands in *Function
+Functions are analogous (`f__decl`, `f__defn`; the expansion lands in *Function
 Declarations* / *Function Definitions 0*, which precede the section for ordinary functions).
-Instantiation is memoised on the mangled name (`Σ.inst`).
+Instantiation is memoised on the mangled name (`Σ.inst`). In a macro body every `__` is pasted
+as a token of its own (`##__##`), so that no macro parameter is glued to the separator.
 
 **D-Fn — function definition.**
 ```
 ⟦fn f(sig) ρ { s* }⟧ᴰ
-   ⇒ FnDecl:  [static] ⟦ρ⟧ᵀ f(⟦sig⟧);   typedef ⟦ρ⟧ᵀ RetType$$f;
+   ⇒ FnDecl:  [static] ⟦ρ⟧ᵀ f(⟦sig⟧);   typedef ⟦ρ⟧ᵀ RetType__f;
    ⇒ FnDefn1: [static] ⟦ρ⟧ᵀ f(⟦sig⟧) {
-                 $continue:;
+                 continue__scope:;
                  ⟦s*⟧ˢ                        (with Γ₀ = ⟨π=[], seen = params⟩)
-                 $break:;
+                 break__scope:;
               }
 ```
 Parameters count as already seen, so `a = …` on a parameter assigns instead of redeclaring.
@@ -246,7 +252,7 @@ introduced in a scope are forgotten when it ends.
 **S-Block.** A block is a scope: it gets the path `π·i` (`i` = number of sibling scopes
 already closed at this level) and its own jump labels.
 ```
-Γ ⊢ { s* } ⇝ "{" L_c(π·i): ⟦s*⟧ L_b(π·i): "}"
+Γ ⊢ { s* } ⇝ "{" L_c(π·i): ⟦s*⟧ L_b(π·i): "}"      (both labels use the block's own path)
 ```
 
 **S-If — the double scope.** An `if` statement opens *two* scopes: a wrapper `π·i`, which
@@ -319,17 +325,17 @@ Parameters are *not* locals of the state (they are passed again on every resume)
 ### 7.2 `C-State` — the state type and `κ`
 
 ```
-State$$f = struct { int line;  bake(N₀) }
+State__f = struct { int line;  bake(N₀) }
 
-bake(N) = ⟦ var$$x : τ ⟧ for each (x ↦ τ) in N          -- the node's own locals
-          · [ union { struct { bake(Nᵢ) } branch$$i  |  child Nᵢ with bake(Nᵢ) ≠ ε } ]
+bake(N) = ⟦ var__x : τ ⟧ for each (x ↦ τ) in N          -- the node's own locals
+          · [ union { struct { bake(Nᵢ) } branch__i  |  child Nᵢ with bake(Nᵢ) ≠ ε } ]
 ```
 Children keep their *original* sibling index `i` even when empty siblings are omitted. Sibling
 scopes are never live at the same time, so they **overlay in a `union`**. (Empty structs and
 unions are omitted because ISO C forbids them.)
 
 ```
-κ(x) = (*co$$State) · (.branch$$i₁ … .branch$$i_m) · .var$$x
+κ(x) = (*co__State) · (.branch__i₁ … .branch__i_m) · .var__x
 ```
 where `i₁…i_m` are the sibling indices from the root to the *first node on the current
 path whose locals contain `x`*. If no node declares `x` (parameter, global, function):
@@ -340,25 +346,25 @@ path whose locals contain `x`*. If no node declares `x` (parameter, global, func
 
 ```
 ⟦fn f(sig) ρ { s* }⟧ᴰ  (coroutine)
-   ⇒ TypeDefn: typedef struct State$$f { … } State$$f;        (C-State)
+   ⇒ TypeDefn: typedef struct State__f { … } State__f;        (C-State)
    ⇒ UtilMacros (once per program):
-        #define co$$Begin       switch((*co$$State).line) { case 0:;
-        #define co$$Finish      }
-        #define co$$Return(i,v) do { (*co$$State).line = i; return v; case i:; } while (0)
-   ⇒ FnDefn1: [static] ⟦ρ⟧ᵀ f(typeof(State$$f *) co$$State, ⟦sig⟧) { co$$Begin
-                 $continue:;  ⟦s*⟧ˢ  $break:;
-              co$$Finish }
+        #define co__Begin       switch((*co__State).line) { case 0:;
+        #define co__Finish      }
+        #define co__Return(i,v) do { (*co__State).line = i; return v; case i:; } while (0)
+   ⇒ FnDefn1: [static] ⟦ρ⟧ᵀ f(typeof(State__f *) co__State, ⟦sig⟧) { co__Begin
+                 continue__scope:;  ⟦s*⟧ˢ  break__scope:;
+              co__Finish }
 
-Γ ⊢ yield e ⇝ co$$Return(k, (⟦e⟧ᴱ))        k = 1, 2, 3, … in translation order      (C-Yield)
-Γ ⊢ yield   ⇝ co$$Return(k,)
+Γ ⊢ yield e ⇝ co__Return(k, (⟦e⟧ᴱ))        k = 1, 2, 3, … in translation order      (C-Yield)
+Γ ⊢ yield   ⇝ co__Return(k,)
 
 Γ ⊢ coinit(s) ⇝ s.line = 0                  -- an ordinary assignment to member `line`   (C-Init)
 ```
 The resume-point number `k` replaces `__LINE__` so each `case` label is unique. In Scythe the
-state is declared as `s: *f` (`T-CoState`: a `State$$f` value), initialised with `coinit(s)`,
+state is declared as `s: *f` (`T-CoState`: a `State__f` value), initialised with `coinit(s)`,
 and resumed with `f(&s, args)`:
 ```
-state: *coroutineFn                       State$$coroutineFn state;
+state: *coroutineFn                       State__coroutineFn state;
 coinit(state)                       ↦     state.line = 0;
 value = coroutineFn(&state, 1)            auto value = coroutineFn(&state, 1);
 ```
@@ -408,7 +414,7 @@ The output is fixed-order sections, each wrapped in `// BEGIN SECTION: n` … `/
 | `extern fn`, `extern x: τ` | Externs |
 | `alias` | Aliases |
 | `struct`/`union`, generic instantiation | Type Declarations (forward `typedef`), Type Definitions (body) |
-| `fn` (non-generic), instantiation | Function Declarations (+`RetType$$f`), Function Definitions 1 / 0 |
+| `fn` (non-generic), instantiation | Function Declarations (+`RetType__f`), Function Definitions 1 / 0 |
 | global `x: τ`, `x = e` | Global Variables |
 | lambda | Function Declarations, Lambdas |
 | `export` | Exports (comment) |
@@ -443,23 +449,20 @@ two places only).
 
 ## 10. Where the implementation differs from the rules (found by running `scc` + `gcc -std=c2x`)
 
-Decide per item whether to fix the code or to leave it off the slides.
+All earlier deviations are fixed: array literals keep their closing brace and are declared with
+an explicit array type; enum constants are emitted as `E__C`; aliases are expanded at every use
+(`D-Alias`); externs are never `static`; macro pasting separates every `__` from the
+parameters; blocks use their own path for `L_b` (no duplicate labels); `$` is not used in
+generated names (§1); and the template macros are named `T__decl` / `T__defn` (lowercase kinds
+can never equal an instantiation name, because type arguments are type names or built-in
+types, never `decl` / `defn`).
 
-1. **Array literals lose their closing brace.** `arr = {1, 2, 3}` ↦ `auto arr = {1, 2, 3;`.
-   Even with the brace, C23 `auto` cannot deduce from a brace list; the intended rule needs
-   `typeof(T[n]) arr = {…}` using `ty`.
-2. **Enum constants.** The enum is emitted with bare constants (`RED`), but `E-Enum` references
-   them as `Color$RED` ⇒ *undeclared identifier*.
-3. **Block labels clash.** `S-Block` emits `L_b` after the scope is popped, so a block directly in
-   the function scope ends with `$break:;` — the function's own label ⇒ *duplicate label*.
-   (It should use the block's path `π·i`, like `$continue`.)
-4. **Generics with ≥ 2 type parameters.** The macro pastes `T$##A$##B`, but `$` is an identifier
-   character, so `A$` is not the parameter `A`: `Pair<int,double>` becomes `Pair$A$double`
-   (one parameter, e.g. `LinkedList<TData>`, works).
-5. **Aliases are never expanded.** `alias Byte = unsigned char` defines `Byte$$Decl()` /
-   `Byte$$Defn()`, but uses of `Byte` / `Vec<int>` do not expand them ⇒ *unknown type name*.
-6. **`extern x: τ`** is emitted as `static extern …` (`D-Static` is applied to externs).
-7. **Design points to confirm** (rules above describe the current behaviour): an unindexed `break`
-   in a non-loop scope leaves only that scope and an unindexed `continue` restarts it;
-   `import a.b` includes `a.h` and `b.h` separately; a coroutine that runs off its end returns
-   no value and keeps `line`; lambdas capture nothing.
+Remaining points to confirm — the rules above describe the current behaviour:
+
+1. An unindexed `break` in a non-loop scope leaves only that scope; an unindexed `continue`
+   restarts it.
+2. `import a.b` includes `a.h` and `b.h` separately.
+3. A coroutine that runs off its end returns no value and keeps `line`.
+4. Lambdas capture nothing.
+5. Inside a coroutine, assigning an array literal to a hoisted local emits `state.arr = {…}`,
+   which C does not allow (a brace list can only initialise a declaration).
