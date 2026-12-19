@@ -7,7 +7,7 @@ Call `zig build test --summary all`. This will also run the tests used by GitHub
 ## Usage
 Run `zig-out/bin/scc.exe` with `stdin` and `stdout` redirected to your source and destination file, respectively.
 
-The batch files file under `testing` are examples of how this works on Windows.
+The batch files `Test*.bat` are examples of how this works on Windows.
 
 ## Documentation
 
